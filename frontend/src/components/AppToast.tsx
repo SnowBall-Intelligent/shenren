@@ -6,13 +6,16 @@ import { ToastContext, type ToastSeverity, type ToastApi } from './useToast'
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false)
-  const [severity, setSeverity] = useState<ToastSeverity>('success')
-  const [message, setMessage] = useState('')
+  const [toast, setToast] = useState<{ id: number; severity: ToastSeverity; message: string }>({
+    id: 0,
+    severity: 'success',
+    message: '',
+  })
 
-  const show = useCallback((next: ToastSeverity, nextMessage: string) => {
-    if (!nextMessage) return
-    setSeverity(next)
-    setMessage(nextMessage)
+  const show = useCallback((severity: ToastSeverity, message: string) => {
+    if (!message) return
+    // Give each notification its own full display time, including repeated successes.
+    setToast((previous) => ({ id: previous.id + 1, severity, message }))
     setOpen(true)
   }, [])
 
@@ -50,13 +53,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     <ToastContext.Provider value={api}>
       {children}
       <Snackbar
+        key={toast.id}
         open={open}
         autoHideDuration={3000}
         onClose={handleClose}
         anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
       >
-        <Alert onClose={handleClose} severity={severity} variant="filled" sx={{ width: '100%' }}>
-          {message}
+        <Alert onClose={handleClose} severity={toast.severity} variant="filled" sx={{ width: '100%' }}>
+          {toast.message}
         </Alert>
       </Snackbar>
     </ToastContext.Provider>

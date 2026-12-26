@@ -118,6 +118,8 @@ export default function AdminsPage() {
             return (
               <Box
                 key={admin.id}
+                role="article"
+                aria-label={admin.username}
                 sx={{
                   display: 'flex',
                   alignItems: 'center',

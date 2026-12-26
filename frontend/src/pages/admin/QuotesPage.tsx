@@ -230,7 +230,7 @@ function QuoteQueue({ status }: { status: Queue }) {
           <SortableContext items={quotes.map((q) => q.id)} strategy={verticalListSortingStrategy}>
             <Stack spacing={2}>
               {quotes.map((q, index) => (
-                <SortableQuoteCard key={q.id} id={q.id} draggable={canSort}>
+                <SortableQuoteCard key={q.id} id={q.id} pinned={!!q.pinned} draggable={canSort}>
                   <Stack
                     direction="row"
                     sx={{ mb: 1, alignItems: 'center', flexWrap: 'wrap', gap: 1 }}
@@ -404,25 +404,36 @@ function PlacementSummary({ quote }: { quote: Quote }) {
 
 function SortableQuoteCard({
   id,
+  pinned,
   draggable,
   children,
 }: {
   id: string
+  pinned: boolean
   draggable: boolean
   children: ReactNode
 }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
-    id,
-    disabled: !draggable,
-  })
+  const {
+    attributes,
+    listeners,
+    setNodeRef,
+    setActivatorNodeRef,
+    transform,
+    transition,
+    isDragging,
+    active,
+    over,
+  } = useSortable({ id, disabled: !draggable, data: { pinned } })
+  // Leave the original order visible while hovering over an invalid group.
+  const crossesGroup = active && over && active.data.current?.pinned !== over.data.current?.pinned
   return (
     <Box
       ref={setNodeRef}
       role="article"
       data-quote-id={id}
       style={{
-        transform: CSS.Transform.toString(transform),
-        transition,
+        transform: crossesGroup ? undefined : CSS.Transform.toString(transform),
+        transition: crossesGroup ? undefined : transition,
         opacity: isDragging ? 0.65 : 1,
       }}
       sx={{
@@ -437,6 +448,7 @@ function SortableQuoteCard({
     >
       {draggable ? (
         <IconButton
+          ref={setActivatorNodeRef}
           size="small"
           {...attributes}
           {...listeners}

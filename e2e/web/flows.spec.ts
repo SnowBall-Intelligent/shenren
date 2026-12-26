@@ -52,7 +52,11 @@ test.describe('admin workflows', () => {
       await page.getByRole('tab', { name: '待审核' }).click()
       await card.getByRole('button', { name: '审核通过' }).click()
       const dialog = page.getByRole('dialog')
-      await expect(dialog.getByLabel('发布时间')).toHaveValue(/^2099-/)
+      const publicationTime = dialog.getByLabel('发布时间', { exact: true })
+      await expect(publicationTime).toHaveValue(/^2099-/)
+      await expect(
+        dialog.getByRole('checkbox', { name: '清除投稿位置，改按发布时间排序' }),
+      ).not.toBeChecked()
       await dialog.getByRole('button', { name: '确认通过' }).click()
       await expect(dialog).toBeHidden()
       expect((await (await api.get('/api/quotes?q=' + content)).json()).total).toBe(0)
@@ -61,7 +65,7 @@ test.describe('admin workflows', () => {
       await page.getByLabel('搜索神人或内容').fill(content)
       await page.getByRole('button', { name: '搜索', exact: true }).click()
       await card.getByRole('button', { name: '修改' }).click()
-      await dialog.getByLabel('发布时间').fill('2000-01-01T12:00')
+      await publicationTime.fill('2000-01-01T12:00')
       await dialog.getByRole('button', { name: '保存' }).click()
       await expect(dialog).toBeHidden()
       await expect(card).toHaveCount(0)
@@ -202,11 +206,20 @@ test('dragging across the pin boundary is rejected; moving inside one group pers
     const z = (await pinned.json()).id as string
     await page.goto('/admin/quotes/list')
     const row = (id: string) => page.locator('[data-quote-id="' + id + '"]')
+    const orderPath = '/api/admin/quotes/reorder'
+    const writes: string[][] = []
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && new URL(req.url()).pathname === orderPath)
+        writes.push(req.postDataJSON().ids)
+    })
     const drag = async (from: string, to: string) => {
       const handle = row(from).getByRole('button', { name: '拖拽排序' })
-      await expect(handle).toBeVisible()
+      const target = row(to).getByRole('button', { name: '拖拽排序' })
+      // Both cards must have settled before measuring the next drop.
+      await handle.click({ trial: true })
+      await target.click({ trial: true })
       const start = await handle.boundingBox()
-      const finish = await row(to).getByRole('button', { name: '拖拽排序' }).boundingBox()
+      const finish = await target.boundingBox()
       if (!start || !finish) throw Error('Missing drag target')
       await page.mouse.move(start.x + 10, start.y + 10)
       await page.mouse.down()
@@ -222,7 +235,17 @@ test('dragging across the pin boundary is rejected; moving inside one group pers
     await drag(b, z)
     await expect(page.getByText(/只能在同一分组内拖拽/)).toBeVisible()
     expect(await ids()).toEqual([z, b, a])
-    await drag(a, b)
+    expect(writes).toEqual([])
+    const [saved] = await Promise.all([
+      page.waitForResponse(
+        (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === orderPath,
+        { timeout: 15_000 },
+      ),
+      drag(a, b),
+    ])
+    expect(saved.status()).toBe(200)
+    expect(writes).toHaveLength(1)
+    expect(writes[0].filter((id) => [z, a, b].includes(id))).toEqual([a, b])
     await expect.poll(ids).toEqual([z, a, b])
     await page.reload()
     await expect(row(a)).toBeVisible()

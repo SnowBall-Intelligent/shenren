@@ -62,7 +62,9 @@ test('super admin can manage roles and ordinary admins only see business modules
   await createDialog.getByLabel('用户名').fill(username)
   await createDialog.getByLabel('密码').fill(password)
   await createDialog.getByRole('button', { name: '创建' }).click()
-  await expect(page.getByText(username, { exact: true })).toBeVisible()
+  const account = page.getByRole('article', { name: username, exact: true })
+  await expect(account.getByText(username, { exact: true })).toBeVisible()
+  await expect(account.getByText('普通管理员', { exact: true })).toBeVisible()
 
   await page.getByLabel(`编辑${username}角色`).click()
   const editDialog = page.getByRole('dialog', { name: '编辑管理员角色' })
@@ -71,6 +73,7 @@ test('super admin can manage roles and ordinary admins only see business modules
   await editDialog.getByRole('button', { name: '保存' }).click()
   await expect(editDialog).toBeHidden()
   await expect(page.getByText('角色已更新')).toBeVisible()
+  await expect(account.getByText('超级管理员', { exact: true })).toBeVisible()
 
   await page.getByLabel(`编辑${username}角色`).click()
   await editDialog.getByRole('combobox', { name: '角色' }).click()
@@ -78,6 +81,7 @@ test('super admin can manage roles and ordinary admins only see business modules
   await editDialog.getByRole('button', { name: '保存' }).click()
   await expect(editDialog).toBeHidden()
   await expect(page.getByText('角色已更新')).toBeVisible()
+  await expect(account.getByText('普通管理员', { exact: true })).toBeVisible()
 
   await page.getByRole('button', { name: '退出', exact: true }).click()
   await page.getByLabel('用户名').fill(username)
