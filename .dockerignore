@@ -8,6 +8,12 @@
 
 # Frontend is not part of the API image
 frontend
+e2e
+**/node_modules
+**/.env*
+**/*.db*
+**/uploads
+**/data/logs
 
 # Build outputs
 backend/target

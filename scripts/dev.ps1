@@ -48,7 +48,8 @@ if (Test-Path $frontendPkg) {
 $env:DATABASE_URL = if ($env:DATABASE_URL) { $env:DATABASE_URL } else { "sqlite://data/shenren.db?mode=rwc" }
 $env:BIND_ADDR = if ($env:BIND_ADDR) { $env:BIND_ADDR } else { "127.0.0.1:3000" }
 
-Write-Host "DATABASE_URL=$($env:DATABASE_URL)"
+$DatabaseKind = if ($env:DATABASE_URL -match "^mysql:") { "MySQL" } elseif ($env:DATABASE_URL -match "^sqlite:") { "SQLite" } else { "configured" }
+Write-Host "Database: $DatabaseKind"
 Write-Host "BIND_ADDR=$($env:BIND_ADDR)"
 Write-Host "Backend hot reload: watchexec -e rs,toml -r cargo run (cwd backend/)"
 

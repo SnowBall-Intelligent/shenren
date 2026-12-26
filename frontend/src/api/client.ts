@@ -9,7 +9,7 @@ export function apiBase(): string {
 
 /** Resolve `/api/...` or `/uploads/...` against `VITE_API_URL`. */
 export function apiUrl(path: string): string {
-  if (path.startsWith('http://') || path.startsWith('https://')) return path
+  if (/^https?:\/\//i.test(path)) return path
   const base = apiBase()
   const p = path.startsWith('/') ? path : `/${path}`
   return base ? `${base}${p}` : p
@@ -27,14 +27,23 @@ export class ApiError extends Error {
   }
 }
 
-async function parseError(res: Response): Promise<ApiError> {
+export const SESSION_EXPIRED = 'shenren-session-expired'
+
+async function parseError(res: Response, path: string): Promise<ApiError> {
+  if (res.status === 401 && path.startsWith('/api/admin/') && path !== '/api/admin/login') {
+    window.dispatchEvent(new Event(SESSION_EXPIRED))
+  }
   let body: ApiErrorBody | null = null
   try {
     body = (await res.json()) as ApiErrorBody
   } catch {
     /* ignore */
   }
-  const message = body?.message || body?.error || res.statusText || `HTTP ${res.status}`
+  const raw = body?.message || body?.error
+  let message = typeof raw === 'string' ? raw : `请求失败（HTTP ${res.status}）`
+  const wait = Number(res.headers.get('retry-after'))
+  if (res.status === 429 && Number.isFinite(wait) && wait > 0)
+    message += `，请在 ${Math.ceil(wait)} 秒后重试`
   return new ApiError(res.status, message, body)
 }
 
@@ -52,7 +61,7 @@ export async function apiJson<T>(path: string, options: JsonOptions = {}): Promi
     ...rest,
   })
   if (!res.ok) {
-    throw await parseError(res)
+    throw await parseError(res, path)
   }
   if (res.status === 204) {
     return undefined as T
@@ -64,14 +73,18 @@ export async function apiJson<T>(path: string, options: JsonOptions = {}): Promi
   return JSON.parse(text) as T
 }
 
-export async function apiForm<T>(path: string, form: FormData, method: string = 'POST'): Promise<T> {
+export async function apiForm<T>(
+  path: string,
+  form: FormData,
+  method: string = 'POST',
+): Promise<T> {
   const res = await fetch(apiUrl(path), {
     method,
     credentials: 'include',
     body: form,
   })
   if (!res.ok) {
-    throw await parseError(res)
+    throw await parseError(res, path)
   }
   if (res.status === 204) {
     return undefined as T
@@ -86,7 +99,7 @@ export async function apiForm<T>(path: string, form: FormData, method: string = 
 /** Resolve avatar/upload paths for <img src>. */
 export function uploadUrl(path: string | null | undefined): string | undefined {
   if (!path) return undefined
-  if (path.startsWith('http://') || path.startsWith('https://')) return path
+  if (/^https?:\/\//i.test(path)) return path
   if (path.startsWith('/')) return apiUrl(path)
   return apiUrl(`/uploads/${path.replace(/^\.?\/?uploads\//, '')}`)
 }

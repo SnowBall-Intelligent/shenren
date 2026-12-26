@@ -61,17 +61,6 @@ impl RateLimiters {
         };
         lim.check(ip)
     }
-
-    pub fn retry_after(&self, bucket: Bucket) -> u64 {
-        let lim = match bucket {
-            Bucket::Home => &self.home,
-            Bucket::Submit => &self.submit,
-            Bucket::Login => &self.login,
-            Bucket::Admin => &self.admin,
-            Bucket::Uploads => &self.uploads,
-        };
-        lim.window.as_secs().max(1)
-    }
 }
 
 impl Limiter {
@@ -104,7 +93,8 @@ impl Limiter {
         let entry = g.map.entry(ip).or_default();
         entry.retain(|t| now.duration_since(*t) < self.window);
         if entry.len() >= self.max_requests {
-            return Err(self.window.as_secs().max(1));
+            let wait = self.window.saturating_sub(now.duration_since(entry[0]));
+            return Err((wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1));
         }
         entry.push(now);
         Ok(())

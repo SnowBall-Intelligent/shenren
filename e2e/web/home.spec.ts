@@ -44,10 +44,10 @@ test('homepage timeline shows local publication metadata and appends paginated m
   })
   await ensureAdmin(request)
   const personId = await createPerson(request, unique('时间轴神人'))
-  const publishedAt = '2099-08-23T01:02:00Z'
+  const publishedAt = new Date(Date.now() - 1000).toISOString()
   const content = unique('时间轴定位内容')
   const featured = await request.post('/api/admin/quotes', {
-    data: { person_id: personId, content, published_at: publishedAt },
+    data: { person_id: personId, content, pinned: true, published_at: publishedAt },
   })
   expect(featured.status(), await featured.text()).toBe(201)
   for (let index = 0; index < 25; index += 1) {
@@ -100,7 +100,9 @@ test('homepage timeline shows local publication metadata and appends paginated m
   const marker = page.getByTestId(`timeline-marker-${sequence}`)
   await marker.hover()
   await expect(page.getByRole('tooltip')).toContainText(content)
+  await expect(page.getByRole('tooltip')).toContainText(expectedTime)
   await marker.click()
+  await expect(marker).toHaveAttribute('aria-current', 'step')
   await expect
     .poll(() => quoteItem.evaluate((element) => Math.abs(element.getBoundingClientRect().top)))
     .toBeLessThan(500)
@@ -115,7 +117,18 @@ test('homepage timeline shows local publication metadata and appends paginated m
   expect(timelineMetrics.scrollHeight).toBeGreaterThan(timelineMetrics.clientHeight)
 })
 
-test('mobile timeline opens a summary before locating a quote', async ({ page }) => {
+test('mobile timeline opens a summary before locating a quote', async ({ page, playwright }) => {
+  const request = await playwright.request.newContext({
+    baseURL: API,
+    extraHTTPHeaders: { Origin: WEB },
+  })
+  try {
+    await ensureAdmin(request)
+    const owner = await createPerson(request, unique('移动端时间轴'))
+    for (let n = 0; n < 26; n++) await createApprovedQuote(request, owner, unique('移动端-' + n))
+  } finally {
+    await request.dispose()
+  }
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/')
 
@@ -134,7 +147,10 @@ test('mobile timeline opens a summary before locating a quote', async ({ page })
   expect(Math.abs((previewBox?.x ?? 0) + (previewBox?.width ?? 0) / 2 - 195)).toBeLessThan(2)
   expect(Math.abs((previewBox?.y ?? 0) + (previewBox?.height ?? 0) / 2 - 422)).toBeLessThan(2)
 
-  await page.getByTestId(/^quote-item-/).last().scrollIntoViewIfNeeded()
+  await page
+    .getByTestId(/^quote-item-/)
+    .last()
+    .scrollIntoViewIfNeeded()
   const markers = page.getByTestId(/^timeline-marker-/)
   await expect.poll(() => markers.count()).toBeGreaterThan(25)
   await timeline.evaluate((element) => {
@@ -148,6 +164,45 @@ test('mobile timeline opens a summary before locating a quote', async ({ page })
   await locateButton.click()
   await expect(preview).not.toBeVisible()
 
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  )
   expect(overflow).toBeLessThanOrEqual(0)
+})
+
+test('generic types and code remain readable while HTML and unsupported links are filtered', async ({
+  page,
+  playwright,
+}) => {
+  const api = await playwright.request.newContext({
+    baseURL: API,
+    extraHTTPHeaders: { Origin: WEB },
+  })
+  try {
+    await ensureAdmin(api)
+    const p = await createPerson(api, unique('markdown'))
+    const response = await api.post('/api/admin/quotes', {
+      data: {
+        person_id: p,
+        pinned: true,
+        content:
+          'Vec<T> 1 < 2 \x60<b>code</b>\x60 <b>tag</b> [unsupported](file:///example) <https://example.org>',
+      },
+    })
+    expect(response.status()).toBe(201)
+    const { id } = await response.json()
+    await page.goto('/')
+    const card = page.locator('[data-quote-id="' + id + '"]')
+    await expect(card).toContainText('Vec<T> 1 < 2')
+    await expect(card.locator('code')).toHaveText('<b>code</b>')
+    await expect(card.locator('b')).toHaveCount(0)
+    await expect(card).toContainText('unsupported')
+    await expect(card.getByRole('link', { name: 'unsupported' })).toHaveCount(0)
+    await expect(card.getByRole('link', { name: 'https://example.org' })).toHaveAttribute(
+      'href',
+      /^https:\/\/example\.org\/?$/,
+    )
+  } finally {
+    await api.dispose()
+  }
 })

@@ -81,6 +81,7 @@ impl IntoResponse for AppError {
                     StatusCode::TOO_MANY_REQUESTS,
                     [(axum::http::header::RETRY_AFTER, retry)],
                     Json(json!({
+                        "code":"rate_limited",
                         "message": "请求过于频繁，请稍后再试",
                         "error": "请求过于频繁，请稍后再试"
                     })),
@@ -93,7 +94,7 @@ impl IntoResponse for AppError {
             } => {
                 let mut response = (
                     StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({ "message": message, "error": message })),
+                    Json(json!({ "code": if retry_after.is_some(){"rate_limited"}else{"quota_exhausted"}, "message": message, "error": message })),
                 )
                     .into_response();
                 if let Some(secs) = retry_after {
@@ -108,28 +109,57 @@ impl IntoResponse for AppError {
                 return response;
             }
             AppError::Db(e) => {
-                tracing::error!("database error: {e}");
-                (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                let description = e.to_string();
+                if description.contains("database is locked")
+                    || description.contains("Lock wait timeout")
+                    || description.contains("Deadlock found")
+                {
+                    tracing::warn!("database write lock contention");
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "数据库繁忙，请稍后重试".to_owned(),
+                    )
+                } else if matches!(
+                    e.sql_err(),
+                    Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+                ) {
+                    (StatusCode::CONFLICT, "记录已存在或已变更".to_owned())
+                } else {
+                    tracing::error!("database operation failed");
+                    (StatusCode::INTERNAL_SERVER_ERROR, "数据库错误".to_string())
+                }
             }
             AppError::Io(e) => {
-                tracing::error!("io error: {e}");
+                tracing::error!(kind=?e.kind(),"io error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "文件读写错误".to_string(),
                 )
             }
-            AppError::Session(e) => {
-                tracing::error!("session error: {e}");
+            AppError::Session(_) => {
+                tracing::error!("session operation failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "会话错误".to_string())
             }
             AppError::Internal(m) => {
-                tracing::error!("internal error: {m}");
+                tracing::error!(reason=%crate::logging::redact_sensitive(m),"internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "服务器错误".to_string())
             }
             AppError::CaptchaFailed(m) => (StatusCode::BAD_REQUEST, m.clone()),
         };
 
-        let mut body = json!({ "message": message, "error": message });
+        let code = match status {
+            StatusCode::BAD_REQUEST if matches!(self, AppError::CaptchaFailed(_)) => {
+                "captcha_failed"
+            }
+            StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+            _ => "internal_error",
+        };
+        let mut body = json!({ "code":code, "message": message, "error": message });
         if matches!(self, AppError::CaptchaFailed(_)) {
             body["captcha_fallback"] = json!(true);
         }

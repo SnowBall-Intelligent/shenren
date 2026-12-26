@@ -1,21 +1,16 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { CssBaseline, ThemeProvider, useMediaQuery } from '@mui/material'
 import { createAppTheme } from '../theme'
 
-export type ThemePreference = 'system' | 'light' | 'dark'
-
-type ThemeModeContextValue = {
-  preference: ThemePreference
-  resolvedMode: 'light' | 'dark'
-  setPreference: (preference: ThemePreference) => void
-}
-
-const STORAGE_KEY = 'shenren-theme'
-const ThemeModeContext = createContext<ThemeModeContextValue | null>(null)
+import { STORAGE_KEY, ThemeModeContext, type ThemePreference } from './useThemeMode'
 
 function storedPreference(): ThemePreference {
-  const value = window.localStorage.getItem(STORAGE_KEY)
-  return value === 'light' || value === 'dark' || value === 'system' ? value : 'system'
+  try {
+    const value = window.localStorage.getItem(STORAGE_KEY)
+    return value === 'light' || value === 'dark' || value === 'system' ? value : 'system'
+  } catch {
+    return 'system'
+  }
 }
 
 export function ThemeModeProvider({ children }: { children: ReactNode }) {
@@ -26,7 +21,11 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
 
   const setPreference = (next: ThemePreference) => {
     setPreferenceState(next)
-    window.localStorage.setItem(STORAGE_KEY, next)
+    try {
+      window.localStorage.setItem(STORAGE_KEY, next)
+    } catch {
+      // The current tab keeps its in-memory preference in private browsing.
+    }
   }
 
   useEffect(() => {
@@ -46,10 +45,4 @@ export function ThemeModeProvider({ children }: { children: ReactNode }) {
       </ThemeProvider>
     </ThemeModeContext.Provider>
   )
-}
-
-export function useThemeMode() {
-  const context = useContext(ThemeModeContext)
-  if (!context) throw new Error('useThemeMode must be used inside ThemeModeProvider')
-  return context
 }

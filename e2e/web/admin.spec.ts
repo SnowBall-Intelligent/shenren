@@ -23,12 +23,17 @@ test('admin can create a person from the UI', async ({ page }) => {
   await page.getByRole('button', { name: '新增神人' }).click()
   await expect(page.getByRole('dialog')).toBeVisible()
   await page.getByLabel('名称').fill(name)
+  await page.route('https://q2.qlogo.cn/**', (route) => route.abort())
   await page.getByLabel('QQ 号获取头像（可选）').fill('123456789')
+  await expect(page.getByRole('button', { name: '保存' })).toBeDisabled()
+  await page.getByRole('checkbox', { name: /完整 QQ 号/ }).check()
   await page.getByRole('button', { name: '保存' }).click()
   await expect(page.getByText(name)).toBeVisible()
 })
 
-test('super admin can manage roles and ordinary admins only see business modules', async ({ page }) => {
+test('super admin can manage roles and ordinary admins only see business modules', async ({
+  page,
+}) => {
   const username = unique('界面普通管理员')
   const password = 'web-ordinary-pass-12'
 
@@ -43,9 +48,7 @@ test('super admin can manage roles and ordinary admins only see business modules
   await expect(page.getByRole('link', { name: '基本信息', exact: true }).last()).toBeVisible()
   await page.getByRole('link', { name: '人机验证', exact: true }).last().click()
   await expect(page).toHaveURL(/\/admin\/settings\/captcha/)
-  await expect(
-    page.getByRole('switch', { name: '修改管理员账号时要求人机验证' }),
-  ).toBeVisible()
+  await expect(page.getByRole('switch', { name: '修改管理员账号时要求人机验证' })).toBeVisible()
   await expect(page.getByRole('link', { name: 'API Key', exact: true }).last()).toBeVisible()
   await page.getByRole('link', { name: '管理员', exact: true }).last().click()
   await expect(page).toHaveURL(/\/admin\/admins/)
@@ -111,7 +114,11 @@ test('theme preference persists across reloads', async ({ page }) => {
   await page.goto('/')
   await page.getByRole('button', { name: '外观模式' }).click()
   await page.getByRole('menuitem', { name: '深色' }).click()
-  await expect.poll(() => page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark')
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.style.colorScheme))
+    .toBe('dark')
   await page.reload()
-  await expect.poll(() => page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark')
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.style.colorScheme))
+    .toBe('dark')
 })

@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod api_keys;
 pub mod external;
+pub mod moderation;
 pub mod public;
 
 use std::net::SocketAddr;
@@ -12,20 +13,17 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use sea_orm::EntityTrait;
 use serde_json::json;
-use tower::ServiceBuilder;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 use tower_sessions::cookie::SameSite;
-use tower_sessions::{Expiry, MemoryStore, Session, SessionManagerLayer};
+use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 
 use crate::config::{origin_from_referer, Config};
-use crate::entities::admins;
 use crate::error::AppError;
 use crate::logging::{emit_audit, AuditContext};
-use crate::services::auth::{require_super_admin, SESSION_ADMIN_ID};
 use crate::services::rate_limit::Bucket;
 use crate::state::AppState;
 
@@ -34,6 +32,7 @@ pub fn app_router(state: AppState, config: &Config) -> Router {
     let session_layer = SessionManagerLayer::new(session_store)
         .with_name("shenren_session")
         .with_http_only(true)
+        .with_always_save(true)
         .with_same_site(config.cookie_same_site)
         .with_secure(config.cookie_secure || config.cookie_same_site == SameSite::None)
         .with_path("/")
@@ -45,10 +44,14 @@ pub fn app_router(state: AppState, config: &Config) -> Router {
         .route("/site", get(public::get_site))
         .route("/quotes", get(public::list_quotes))
         .route("/persons", get(public::list_persons))
-        .route("/submissions", post(public::create_submission));
+        .route("/submissions", post(public::create_submission))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_mw))
+        .layer(middleware::from_fn_with_state(state.clone(), deadline));
 
-    let admin_api = admin_routes(state.clone())
+    let admin_api = admin_routes()
         .layer(middleware::from_fn_with_state(state.clone(), admin_csrf_mw))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_mw))
+        .layer(middleware::from_fn_with_state(state.clone(), deadline))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             admin_audit_mw,
@@ -64,66 +67,104 @@ pub fn app_router(state: AppState, config: &Config) -> Router {
     let external_api = Router::new()
         .route("/quotes", get(external::list_quotes))
         .route("/quotes/random", get(external::random_quote))
+        .layer(middleware::from_fn_with_state(state.clone(), deadline))
         .layer(external_cors_layer());
 
     let api = Router::new().merge(legacy_api).nest("/v1", external_api);
 
     let uploads = Router::new()
         .nest_service("/uploads", ServeDir::new(state.uploads_dir().clone()))
+        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_mw))
+        .layer(middleware::from_fn_with_state(state.clone(), deadline))
         .layer(cors_layer(config));
 
     tracing::info!("API-only mode; frontend is not served");
 
-    let timeout = Duration::from_secs(config.request_timeout_secs.max(1));
     let concurrency = config.max_concurrency.max(1);
 
     Router::new()
+        .route("/health/ready", get(ready))
         .nest("/api", api)
         .merge(uploads)
         .fallback(|| async {
             (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "message": "not found", "error": "not found" })),
+                Json(json!({ "code":"not_found","message": "not found", "error": "not found" })),
             )
         })
         .layer(middleware::from_fn(uploads_and_security_headers))
-        .layer(middleware::from_fn_with_state(state.clone(), rate_limit_mw))
         .layer(CompressionLayer::new())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             request_log_mw,
         ))
-        .layer(
-            ServiceBuilder::new()
-                .layer(axum::error_handling::HandleErrorLayer::new(
-                    |err: tower::BoxError| async move {
-                        if err.is::<tower::timeout::error::Elapsed>() {
-                            (
-                                StatusCode::REQUEST_TIMEOUT,
-                                Json(json!({
-                                    "message": "请求超时",
-                                    "error": "请求超时"
-                                })),
-                            )
-                                .into_response()
-                        } else {
-                            (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(json!({
-                                    "message": "服务器错误",
-                                    "error": "服务器错误"
-                                })),
-                            )
-                                .into_response()
-                        }
-                    },
-                ))
-                .layer(tower::timeout::TimeoutLayer::new(timeout))
-                .layer(tower::limit::ConcurrencyLimitLayer::new(concurrency)),
-        )
+        .layer(GlobalConcurrencyLimitLayer::new(concurrency))
         .with_state(state)
 }
 
+async fn ready(State(state): State<AppState>) -> StatusCode {
+    use sea_orm::ConnectionTrait;
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        state.db.execute_unprepared("SELECT 1"),
+    )
+    .await
+    {
+        Ok(Ok(_)) => StatusCode::NO_CONTENT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+// Inside the audit and CORS layers so 408 follows the same path as all other responses.
+async fn deadline(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let query = matches!(*req.method(), Method::GET | Method::HEAD);
+    let multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"multipart/"));
+    match crate::services::write::with_deadline(
+        Duration::from_secs(state.config.request_timeout_secs.max(1)),
+        next.run(req),
+    )
+    .await
+    {
+        Ok(response)
+            if matches!(response.status().as_u16(), 400 | 413 | 415 | 422)
+                && !response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|s| s.to_str().ok())
+                    .is_some_and(|s| s.starts_with("application/json")) =>
+        {
+            let (code, message) = match response.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    ("payload_too_large", "请求内容过大，头像最大 5 MiB")
+                }
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    ("unsupported_media_type", "请求内容类型不正确")
+                }
+                StatusCode::UNPROCESSABLE_ENTITY => ("invalid_body", "请求字段类型或必填字段无效"),
+                _ if query => (
+                    "invalid_query",
+                    "查询参数格式有误，请检查页码、数量、筛选条件和人物 ID",
+                ),
+                _ if multipart => ("invalid_form", "上传表单或路径参数无效"),
+                _ => ("invalid_request", "请求路径或 JSON 格式有误"),
+            };
+            (
+                response.status(),
+                Json(json!({"code":code,"message":message,"error":message})),
+            )
+                .into_response()
+        }
+        Ok(response) => response,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(json!({"code":"timeout","message":"请求超时，请刷新后重试","error":"请求超时"})),
+        )
+            .into_response(),
+    }
+}
 async fn request_log_mw(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -135,7 +176,7 @@ async fn request_log_mw(
         .extensions()
         .get::<MatchedPath>()
         .map(MatchedPath::as_str)
-        .unwrap_or_else(|| request.uri().path())
+        .unwrap_or("<unmatched>")
         .to_string();
     let client_ip = state.config.client_ip(request.headers(), addr);
     let started = Instant::now();
@@ -213,6 +254,12 @@ fn audit_operation(method: &Method, path: &str) -> Option<AuditOperation> {
         }
         (&Method::PUT, ["settings"]) => ("update", "settings", None),
         (&Method::PUT, ["captcha"]) => ("update", "captcha", None),
+        (&Method::POST, ["persons", id, "transfer"]) => {
+            ("transfer", "persons", Some((*id).to_string()))
+        }
+        (&Method::POST, ["quotes", id, "resubmit"]) => {
+            ("resubmit", "quotes", Some((*id).to_string()))
+        }
         (&Method::POST, ["persons"]) => ("create", "persons", None),
         (&Method::PUT, ["persons", id]) => ("update", "persons", Some((*id).to_string())),
         (&Method::DELETE, ["persons", id]) => ("delete", "persons", Some((*id).to_string())),
@@ -235,19 +282,9 @@ fn audit_operation(method: &Method, path: &str) -> Option<AuditOperation> {
     })
 }
 
-async fn session_admin(session: &Session, state: &AppState) -> Option<admins::Model> {
-    let id: i64 = session.get(SESSION_ADMIN_ID).await.ok().flatten()?;
-    admins::Entity::find_by_id(id)
-        .one(&state.db)
-        .await
-        .ok()
-        .flatten()
-}
-
 async fn admin_audit_mw(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    session: Session,
     mut request: Request,
     next: Next,
 ) -> Response {
@@ -255,24 +292,20 @@ async fn admin_audit_mw(
         return next.run(request).await;
     };
     let client_ip = state.config.client_ip(request.headers(), addr);
-    let actor_before = session_admin(&session, &state).await;
     let context = AuditContext::default();
     request.extensions_mut().insert(context.clone());
 
     let response = next.run(request).await;
-    let actor = match actor_before {
-        Some(actor) => Some(actor),
-        None => session_admin(&session, &state).await,
-    };
+    let actor = context.actor();
     let attempted_username = context.username();
     let contextual_resource_id = context.resource_id();
     emit_audit(
-        actor.as_ref().map(|admin| admin.id),
+        actor.as_ref().map(|a| a.0),
         actor
             .as_ref()
-            .map(|admin| admin.username.as_str())
+            .map(|a| a.1.as_str())
             .or(attempted_username.as_deref()),
-        actor.as_ref().map(|admin| admin.role.as_str()),
+        actor.as_ref().map(|a| a.2.as_str()),
         operation.action,
         operation.resource,
         operation
@@ -285,7 +318,7 @@ async fn admin_audit_mw(
     response
 }
 
-fn admin_routes(state: AppState) -> Router<AppState> {
+fn admin_routes() -> Router<AppState> {
     let super_admin_routes = Router::new()
         .route("/admins", get(admin::list_admins).post(admin::create_admin))
         .route("/admins/{id}", delete(admin::delete_admin))
@@ -303,8 +336,7 @@ fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/captcha",
             get(admin::get_captcha).put(admin::update_captcha),
-        )
-        .route_layer(middleware::from_fn_with_state(state, super_admin_mw));
+        );
 
     Router::new()
         .route("/bootstrap-status", get(admin::bootstrap_status))
@@ -322,24 +354,29 @@ fn admin_routes(state: AppState) -> Router<AppState> {
         )
         .route(
             "/quotes",
-            get(admin::list_quotes_admin).post(admin::create_quote),
+            get(moderation::list_quotes_admin).post(moderation::create_quote),
         )
-        .route("/quotes/reorder", post(admin::reorder_quotes))
+        .route("/persons/{id}/transfer", post(admin::transfer_person))
+        .route("/quotes/{id}/resubmit", post(moderation::resubmit))
+        .route("/quotes/reorder", post(moderation::reorder_quotes))
         .route(
             "/quotes/{id}",
-            put(admin::update_quote).delete(admin::delete_quote),
+            put(moderation::update_quote).delete(moderation::delete_quote),
         )
-        .route("/quotes/{id}/move", post(admin::move_quote))
-        .route("/quotes/{id}/approve", post(admin::approve_quote))
-        .route("/quotes/{id}/approve-json", post(admin::approve_quote_json))
-        .route("/quotes/{id}/reject", post(admin::reject_quote))
+        .route("/quotes/{id}/move", post(moderation::move_quote))
+        .route("/quotes/{id}/approve", post(moderation::approve_quote))
+        .route(
+            "/quotes/{id}/approve-json",
+            post(moderation::approve_quote_json),
+        )
+        .route("/quotes/{id}/reject", post(moderation::reject_quote))
         .merge(super_admin_routes)
 }
 
 fn external_cors_layer() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(Any)
-        .allow_methods([Method::GET, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
         .allow_headers([header::AUTHORIZATION, header::ACCEPT])
         .expose_headers([
             header::RETRY_AFTER,
@@ -367,6 +404,7 @@ fn cors_layer(config: &Config) -> CorsLayer {
         }))
         .allow_methods([
             Method::GET,
+            Method::HEAD,
             Method::POST,
             Method::PUT,
             Method::DELETE,
@@ -383,15 +421,18 @@ async fn rate_limit_mw(
     request: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    let path = request.uri().path().to_string();
+    let path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|u| u.0.path())
+        .unwrap_or_else(|| request.uri().path())
+        .to_owned();
     let Some(bucket) = bucket_for(request.method(), &path) else {
         return Ok(next.run(request).await);
     };
     let ip = state.config.client_ip(request.headers(), addr);
     if let Err(retry) = state.rate_limiters.check(bucket, ip) {
-        return Err(AppError::TooManyRequests {
-            retry_after: retry.max(state.rate_limiters.retry_after(bucket)),
-        });
+        return Err(AppError::TooManyRequests { retry_after: retry });
     }
     Ok(next.run(request).await)
 }
@@ -445,20 +486,19 @@ async fn admin_csrf_mw(
     }
 }
 
-async fn super_admin_mw(
-    State(state): State<AppState>,
-    session: Session,
-    request: Request,
-    next: Next,
-) -> Result<Response, AppError> {
-    require_super_admin(&session, &state.db).await?;
-    Ok(next.run(request).await)
-}
-
 async fn uploads_and_security_headers(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_ascii_lowercase();
     let is_svg = path.starts_with("/uploads/") && path.ends_with(".svg");
     let mut res = next.run(request).await;
+    if path.starts_with("/api/") && res.status() == StatusCode::METHOD_NOT_ALLOWED {
+        let json=Json(json!({"code":"method_not_allowed","message":"不支持此请求方法","error":"不支持此请求方法"})).into_response();
+        *res.body_mut() = json.into_body();
+        res.headers_mut().remove(header::CONTENT_LENGTH);
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
     let headers = res.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -492,7 +532,7 @@ pub fn cached_json(headers: &axum::http::HeaderMap, body: &crate::cache::CachedB
             StatusCode::NOT_MODIFIED,
             [
                 (header::ETAG, body.etag.clone()),
-                (header::CACHE_CONTROL, "public, max-age=5".to_string()),
+                (header::CACHE_CONTROL, "public, no-cache".to_string()),
             ],
         )
             .into_response();
@@ -504,7 +544,7 @@ pub fn cached_json(headers: &axum::http::HeaderMap, body: &crate::cache::CachedB
                 "application/json; charset=utf-8".to_string(),
             ),
             (header::ETAG, body.etag.clone()),
-            (header::CACHE_CONTROL, "public, max-age=5".to_string()),
+            (header::CACHE_CONTROL, "public, no-cache".to_string()),
         ],
         body.bytes.clone(),
     )

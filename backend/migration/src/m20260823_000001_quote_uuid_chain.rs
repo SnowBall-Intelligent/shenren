@@ -20,14 +20,61 @@ struct OldQuoteRow {
     reviewed_by: Option<i64>,
 }
 
+// Old SQLite releases could commit the first rename and then fail. The
+// numeric table is the source of truth until the complete swap commits.
+pub(crate) async fn recover_interrupted(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    if manager.has_table("quotes").await? || !manager.has_table("quotes_legacy").await? {
+        return Ok(());
+    }
+    if !manager.has_column("quotes_legacy", "sort_order").await?
+        || !manager.has_table("seaql_migrations").await?
+        || manager.has_table("quotes_interrupted_backup").await?
+    {
+        return Err(DbErr::Custom(
+            "ambiguous interrupted quotes migration; preserve tables for recovery".into(),
+        ));
+    }
+    let db = manager.get_connection();
+    let newer = db.query_one(Statement::from_string(DatabaseBackend::Sqlite,
+        "SELECT version FROM seaql_migrations WHERE version > 'm20260823_000001_quote_uuid_chain' LIMIT 1")).await?;
+    if newer.is_some() {
+        return Err(DbErr::Custom(
+            "missing active quotes table after newer migrations".into(),
+        ));
+    }
+    if manager.has_table("quotes_new").await? {
+        if !manager.has_column("quotes_new", "place_after_id").await?
+            || manager.has_column("quotes_new", "sort_order").await?
+        {
+            return Err(DbErr::Custom("unexpected quotes_new schema".into()));
+        }
+        db.execute_unprepared("ALTER TABLE quotes_new RENAME TO quotes_interrupted_backup")
+            .await?;
+    }
+    db.execute_unprepared("ALTER TABLE quotes_legacy RENAME TO quotes")
+        .await?;
+    db.execute_unprepared(
+        "DELETE FROM seaql_migrations WHERE version = 'm20260823_000001_quote_uuid_chain'",
+    )
+    .await?;
+    eprintln!("Recovered interrupted quote table swap from the intact legacy table");
+    Ok(())
+}
+
 #[derive(DeriveMigrationName)]
 pub struct Migration;
 
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        if !manager.has_table("quotes").await? {
+            return Err(DbErr::Custom("missing quotes table".into()));
+        }
         if !manager.has_column("quotes", "sort_order").await? {
-            return Ok(());
+            if !manager.has_column("quotes", "place_after_id").await? {
+                return Err(DbErr::Custom("unexpected quotes schema".into()));
+            }
+            return ensure_indexes(manager).await;
         }
 
         let db = manager.get_connection();
@@ -96,13 +143,18 @@ impl MigrationTrait for Migration {
             _ => unreachable!(),
         };
 
-        db.execute_unprepared("PRAGMA foreign_keys = OFF")
-            .await
-            .ok();
-        db.execute_unprepared("DROP TABLE IF EXISTS quotes_new")
-            .await?;
-        db.execute_unprepared("DROP TABLE IF EXISTS quotes_legacy")
-            .await?;
+        if manager.has_table("quotes_legacy").await? {
+            return Err(DbErr::Custom(
+                "ambiguous legacy quote table; refusing to overwrite it".into(),
+            ));
+        }
+        if manager.has_table("quotes_new").await? {
+            if manager.has_table("quotes_interrupted_backup").await? {
+                return Err(DbErr::Custom("multiple incomplete quote migrations".into()));
+            }
+            db.execute_unprepared("ALTER TABLE quotes_new RENAME TO quotes_interrupted_backup")
+                .await?;
+        }
 
         db.execute_unprepared(&format!(
             "CREATE TABLE quotes_new (
@@ -146,7 +198,7 @@ impl MigrationTrait for Migration {
                     id, person_id, proposed_person_name, content, source, status, pinned,
                     published_at, place_before_id, place_after_id, created_at, reviewed_at,
                     reviewed_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ) VALUES (?, (SELECT id FROM persons WHERE id=?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT id FROM admins WHERE id=?))",
                 vec![
                     new_id.into(),
                     row.person_id.into(),
@@ -166,6 +218,17 @@ impl MigrationTrait for Migration {
             .await?;
         }
 
+        let complete = db.query_one(Statement::from_sql_and_values(
+            backend,
+            "SELECT 1 WHERE (SELECT COUNT(*) FROM quotes_new)=? AND (SELECT COUNT(*) FROM quotes)=?",
+            [ (rows.len() as i64).into(), (rows.len() as i64).into() ],
+        )).await?;
+        if complete.is_none() {
+            return Err(DbErr::Custom(
+                "quote count changed during migration; preserved both tables".into(),
+            ));
+        }
+
         match backend {
             DatabaseBackend::MySql => {
                 db.execute_unprepared("RENAME TABLE quotes TO quotes_legacy, quotes_new TO quotes")
@@ -174,8 +237,7 @@ impl MigrationTrait for Migration {
             DatabaseBackend::Sqlite => {
                 db.execute_unprepared("ALTER TABLE quotes RENAME TO quotes_legacy")
                     .await?;
-                // SQLite keeps the old table name visible until commit; finalize the swap explicitly.
-                db.execute_unprepared("COMMIT").await.ok();
+                // The outer SQLite transaction also records the migration version.
                 db.execute_unprepared("ALTER TABLE quotes_new RENAME TO quotes")
                     .await?;
             }
@@ -183,28 +245,7 @@ impl MigrationTrait for Migration {
         }
         db.execute_unprepared("DROP TABLE quotes_legacy").await?;
 
-        create_index_if_missing(
-            manager,
-            "idx_quotes_status_created_at",
-            &[Quotes::Status, Quotes::CreatedAt],
-        )
-        .await?;
-        create_index_if_missing(
-            manager,
-            "idx_quotes_status_person_created_at",
-            &[Quotes::Status, Quotes::PersonId, Quotes::CreatedAt],
-        )
-        .await?;
-        create_index_if_missing(
-            manager,
-            "idx_quotes_status_pinned",
-            &[Quotes::Status, Quotes::Pinned],
-        )
-        .await?;
-
-        db.execute_unprepared("PRAGMA foreign_keys = ON").await.ok();
-
-        Ok(())
+        ensure_indexes(manager).await
     }
 
     async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
@@ -212,6 +253,28 @@ impl MigrationTrait for Migration {
             "quote uuid chain migration cannot be reversed automatically".into(),
         ))
     }
+}
+
+async fn ensure_indexes(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    create_index_if_missing(
+        manager,
+        "idx_quotes_status_created_at",
+        &[Quotes::Status, Quotes::CreatedAt],
+    )
+    .await?;
+    create_index_if_missing(
+        manager,
+        "idx_quotes_status_person_created_at",
+        &[Quotes::Status, Quotes::PersonId, Quotes::CreatedAt],
+    )
+    .await?;
+    create_index_if_missing(
+        manager,
+        "idx_quotes_status_pinned",
+        &[Quotes::Status, Quotes::Pinned],
+    )
+    .await?;
+    Ok(())
 }
 
 async fn create_index_if_missing(

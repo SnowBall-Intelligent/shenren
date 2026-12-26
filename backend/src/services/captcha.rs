@@ -232,8 +232,8 @@ async fn verify_turnstile(
         .form(&form)
         .send()
         .await
-        .map_err(|e| {
-            tracing::error!("turnstile siteverify failed: {e}");
+        .map_err(|_| {
+            tracing::error!("turnstile siteverify failed");
             AppError::captcha_failed("人机验证失败，请重试")
         })?;
     let body: SuccessBody = res
@@ -270,8 +270,8 @@ async fn verify_recaptcha(
         .form(&form)
         .send()
         .await
-        .map_err(|e| {
-            tracing::error!("recaptcha siteverify failed: {e}");
+        .map_err(|_| {
+            tracing::error!("recaptcha siteverify failed");
             AppError::captcha_failed("人机验证失败，请重试")
         })?;
     let body: SuccessBody = res
@@ -333,8 +333,8 @@ async fn verify_geetest(
         ])
         .send()
         .await
-        .map_err(|e| {
-            tracing::error!("geetest validate failed: {e}");
+        .map_err(|_| {
+            tracing::error!("geetest validate failed");
             AppError::captcha_failed("人机验证失败，请重试")
         })?;
     if !res.status().is_success() {

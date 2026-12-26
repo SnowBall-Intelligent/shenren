@@ -1,12 +1,11 @@
 import { readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { runtimeDir } from '../helpers/test-runtime'
 import { expect, test, type APIRequestContext } from '@playwright/test'
 import { ensureAdmin } from '../helpers/api'
 import { ADMIN_USER, API, unique, WEB } from '../helpers/env'
 
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const auditDir = path.join(root, 'e2e/.tmp/runtime/data/logs/admin')
+const auditDir = path.join(runtimeDir, 'data/logs/admin')
 
 async function auditContents() {
   const names = (await readdir(auditDir)).filter(
@@ -24,7 +23,7 @@ test('super and ordinary admins can securely update their own account', async ({
   const captchaResponse = await request.get('/api/admin/captcha')
   expect(captchaResponse.ok(), await captchaResponse.text()).toBeTruthy()
   const originalCaptcha = (await captchaResponse.json()) as {
-    providers: Array<{ provider: string; site_key: string | null; secret: string | null }>
+    providers: Array<{ provider: string; site_key: string | null; secret_configured: boolean }>
     account_update_enabled: boolean
   }
 
@@ -78,6 +77,20 @@ test('super and ordinary admins can securely update their own account', async ({
     })
     expect(duplicate.status()).toBe(409)
 
+    const otherDevice = await playwright.request.newContext({
+      baseURL: API,
+      extraHTTPHeaders: { Origin: WEB },
+      storageState: { cookies: [], origins: [] },
+    })
+    contexts.push(otherDevice)
+    expect(
+      (
+        await otherDevice.post('/api/admin/login', {
+          data: { username: initialUsername, password: initialPassword },
+        })
+      ).status(),
+    ).toBe(200)
+    expect((await otherDevice.get('/api/admin/me')).status()).toBe(200)
     const nextUsername = unique(`${role}-updated`)
     const nextPassword = `${role}-new-pass-34`
     const updated = await context.put('/api/admin/me', {
@@ -90,7 +103,8 @@ test('super and ordinary admins can securely update their own account', async ({
     expect(updated.ok(), await updated.text()).toBeTruthy()
     const updatedBody = (await updated.json()) as { id: number; username: string; role: string }
     expect(updatedBody).toMatchObject({ id: admin.id, username: nextUsername, role })
-    expect((await context.get('/api/admin/me')).ok()).toBeTruthy()
+    expect((await context.get('/api/admin/me')).status()).toBe(401)
+    expect((await otherDevice.get('/api/admin/me')).status()).toBe(401)
 
     const logout = await context.post('/api/admin/logout')
     expect(logout.status()).toBe(204)
@@ -136,6 +150,25 @@ test('super and ordinary admins can securely update their own account', async ({
     })
     expect(enabled.ok(), await enabled.text()).toBeTruthy()
 
+    const saved = (await enabled.json()).providers
+    expect(saved).toEqual([
+      { provider: 'turnstile', site_key: '1x00000000000000000000AA', secret_configured: true },
+    ])
+    const masked = await request.get('/api/admin/captcha')
+    expect((await masked.json()).providers).toEqual(saved)
+    const retained = { ...saved[0], keep_secret: true }
+    const save = (provider: object) =>
+      request.put('/api/admin/captcha', {
+        data: { providers: [provider], account_update_enabled: true },
+      })
+    expect((await save(retained)).status()).toBe(200)
+    for (const data of [
+      { provider: 'geetest' },
+      { site_key: 'different' },
+      { secret: 'competing' },
+    ]) {
+      expect((await save({ ...retained, ...data })).status()).toBe(400)
+    }
     const protectedMe = await ordinaryContext.get('/api/admin/me')
     expect(protectedMe.ok(), await protectedMe.text()).toBeTruthy()
     const protectedBody = (await protectedMe.json()) as {

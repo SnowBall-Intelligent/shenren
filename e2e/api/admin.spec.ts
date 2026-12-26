@@ -30,8 +30,10 @@ test('admin can create a person and an approved quote', async ({ request }) => {
 test('admin can create a person with a QQ CDN avatar', async ({ request }) => {
   await ensureAdmin(request)
   const qq = '123456789'
+  const refused = await request.post('/api/admin/persons', { multipart: { name: '未确认', qq } })
+  expect(refused.status()).toBe(400)
   const created = await request.post('/api/admin/persons', {
-    multipart: { name: unique('QQ头像'), qq },
+    multipart: { name: unique('QQ头像'), qq, qq_public_confirmed: 'true' },
   })
   expect(created.status(), await created.text()).toBe(201)
   expect((await created.json()).avatar_url).toBe(

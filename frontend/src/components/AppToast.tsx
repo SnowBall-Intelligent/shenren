@@ -1,26 +1,8 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { Alert, Snackbar } from '@mui/material'
 import { ApiError } from '../api/client'
 
-type ToastSeverity = 'success' | 'error' | 'info'
-
-type ToastApi = {
-  success: (message: string) => void
-  error: (message: string) => void
-  info: (message: string) => void
-  fromSuccess: (data: { message?: string } | null | undefined) => void
-  fromError: (err: unknown) => void
-}
-
-const ToastContext = createContext<ToastApi | null>(null)
-
-export function useToast(): ToastApi {
-  const ctx = useContext(ToastContext)
-  if (!ctx) {
-    throw new Error('useToast must be used within ToastProvider')
-  }
-  return ctx
-}
+import { ToastContext, type ToastSeverity, type ToastApi } from './useToast'
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false)
@@ -45,6 +27,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       fromError: (err) => {
         if (err instanceof ApiError && err.message) {
           show('error', err.message)
+          return
+        }
+        if (err instanceof TypeError) {
+          show('error', '网络请求失败，请检查连接后重试')
           return
         }
         if (err instanceof Error && err.message) {

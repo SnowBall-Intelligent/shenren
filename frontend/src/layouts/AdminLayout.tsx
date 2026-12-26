@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { Link as RouterLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   AppBar,
+  Alert,
   Box,
   Collapse,
   Divider,
@@ -35,7 +36,8 @@ import VpnKeyIcon from '@mui/icons-material/VpnKey'
 import ManageAccountsIcon from '@mui/icons-material/ManageAccounts'
 import { adminApi } from '../api'
 import type { AdminMe } from '../api/types'
-import { ApiError } from '../api/client'
+import { useToast } from '../components/useToast'
+import { ApiError, SESSION_EXPIRED } from '../api/client'
 import ThemeModeButton from '../components/ThemeModeButton'
 
 const DRAWER_WIDTH = 240
@@ -117,6 +119,10 @@ export default function AdminLayout() {
   const [mobileOpen, setMobileOpen] = useState(false)
   const [me, setMe] = useState<AdminMe | null>(null)
   const [loading, setLoading] = useState(true)
+  const toast = useToast()
+  const generation = useRef(0)
+  const [loadError, setLoadError] = useState('')
+  const [loggingOut, setLoggingOut] = useState(false)
   const [unauthorized, setUnauthorized] = useState(false)
   const [openGroupId, setOpenGroupId] = useState<string | null>(null)
   const location = useLocation()
@@ -131,34 +137,47 @@ export default function AdminLayout() {
   }
 
   const loadMe = useCallback(async () => {
+    const request = ++generation.current
     setLoading(true)
+    setLoadError('')
     try {
       const user = await adminApi.me()
+      if (request !== generation.current) return
       setMe(user)
       setUnauthorized(false)
-    } catch (e) {
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
-        setUnauthorized(true)
-      } else {
-        setUnauthorized(true)
-      }
-      setMe(null)
+    } catch (error) {
+      if (request !== generation.current) return
+      if (error instanceof ApiError && error.status === 401) setUnauthorized(true)
+      else
+        setLoadError(error instanceof ApiError ? error.message : '无法连接后台，请检查网络后重试')
     } finally {
-      setLoading(false)
+      if (request === generation.current) setLoading(false)
     }
   }, [])
 
   useEffect(() => {
+    const expire = () => {
+      generation.current++
+      setUnauthorized(true)
+      setLoading(false)
+    }
+    window.addEventListener(SESSION_EXPIRED, expire)
     void loadMe()
+    return () => {
+      window.removeEventListener(SESSION_EXPIRED, expire)
+    }
   }, [loadMe])
 
   const handleLogout = async () => {
+    if (loggingOut) return
+    setLoggingOut(true)
     try {
       await adminApi.logout()
-    } catch {
-      /* ignore */
+      navigate('/admin/login', { replace: true })
+    } catch (err) {
+      toast.fromError(err)
+      setLoggingOut(false)
     }
-    navigate('/admin/login', { replace: true })
   }
 
   if (loading) {
@@ -169,6 +188,16 @@ export default function AdminLayout() {
     )
   }
 
+  if (loadError && !unauthorized)
+    return (
+      <Alert
+        severity="error"
+        sx={{ m: 3 }}
+        action={<Button onClick={() => void loadMe()}>重试</Button>}
+      >
+        {loadError}
+      </Alert>
+    )
   if (unauthorized || !me) {
     return <Navigate to="/admin/login" replace state={{ from: location.pathname }} />
   }
@@ -245,7 +274,7 @@ export default function AdminLayout() {
           </ListItemIcon>
           <ListItemText primary="返回前台" />
         </ListItemButton>
-        <ListItemButton onClick={() => void handleLogout()}>
+        <ListItemButton disabled={loggingOut} onClick={() => void handleLogout()}>
           <ListItemIcon sx={{ minWidth: 40 }}>
             <LogoutIcon />
           </ListItemIcon>
@@ -271,7 +300,12 @@ export default function AdminLayout() {
       >
         <Toolbar>
           {isMobile ? (
-            <IconButton color="inherit" edge="start" onClick={() => setMobileOpen(true)} sx={{ mr: 1 }}>
+            <IconButton
+              color="inherit"
+              edge="start"
+              onClick={() => setMobileOpen(true)}
+              sx={{ mr: 1 }}
+            >
               <MenuIcon />
             </IconButton>
           ) : null}
@@ -282,7 +316,13 @@ export default function AdminLayout() {
             {me.username}
           </Typography>
           <ThemeModeButton />
-          <Button color="inherit" size="small" onClick={() => void handleLogout()} startIcon={<LogoutIcon />}>
+          <Button
+            color="inherit"
+            size="small"
+            disabled={loggingOut}
+            onClick={() => void handleLogout()}
+            startIcon={<LogoutIcon />}
+          >
             退出
           </Button>
         </Toolbar>

@@ -1,491 +1,270 @@
-use std::collections::{HashMap, HashSet};
-
-use chrono::{DateTime, FixedOffset};
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, Set,
-};
-use uuid::Uuid;
-
 use crate::entities::{persons, quotes};
 use crate::error::{AppError, AppResult};
+use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use sea_orm::{
+    sea_query::{Expr, SimpleExpr},
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    Select,
+};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+const GAP: i64 = 1_i64 << 32;
 
 pub fn new_quote_id() -> String {
     Uuid::new_v4().to_string()
 }
 
-pub async fn quote_search_condition<C: ConnectionTrait>(db: &C, q: &str) -> AppResult<Condition> {
-    let q = q.trim();
-    let mut cond = Condition::any().add(quotes::Column::Content.contains(q));
-    let people = persons::Entity::find()
-        .filter(persons::Column::Name.contains(q))
-        .all(db)
-        .await?;
-    let ids: Vec<i64> = people.into_iter().map(|p| p.id).collect();
-    if !ids.is_empty() {
-        cond = cond.add(quotes::Column::PersonId.is_in(ids));
+pub fn normalized_time(at: DateTime<FixedOffset>) -> AppResult<DateTime<FixedOffset>> {
+    let utc = at.to_utc().fixed_offset();
+    if !(1000..=9999).contains(&utc.year()) || utc.nanosecond() >= 1_000_000_000 {
+        return Err(AppError::bad_request("发布时间必须在 1000 至 9999 年之间"));
     }
-    Ok(cond)
-}
-
-async fn load_bucket<C: ConnectionTrait>(db: &C, pinned: bool) -> AppResult<Vec<quotes::Model>> {
-    Ok(quotes::Entity::find()
-        .filter(quotes::Column::Status.eq(quotes::status::APPROVED))
-        .filter(quotes::Column::Pinned.eq(pinned))
-        .all(db)
-        .await?)
-}
-
-pub fn build_chain_order(rows: &[quotes::Model]) -> AppResult<Vec<String>> {
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let by_id: HashMap<&str, &quotes::Model> = rows.iter().map(|q| (q.id.as_str(), q)).collect();
-    let heads: Vec<&quotes::Model> = rows.iter().filter(|q| q.place_after_id.is_none()).collect();
-    if heads.is_empty() {
-        return Err(AppError::internal("语录链缺少链头"));
-    }
-    let start = heads[0];
-    let mut order = Vec::with_capacity(rows.len());
-    let mut seen = HashSet::new();
-    let mut current = Some(start);
-    while let Some(node) = current {
-        if !seen.insert(node.id.as_str()) {
-            return Err(AppError::internal("语录链存在环"));
-        }
-        order.push(node.id.clone());
-        let next_id = node.place_before_id.as_deref();
-        current = next_id.and_then(|id| by_id.get(id).copied());
-    }
-    if order.len() != rows.len() {
-        return Err(AppError::internal("语录链断裂或存在多个链头"));
-    }
-    Ok(order)
-}
-
-pub async fn chain_order_for_bucket<C: ConnectionTrait>(
-    db: &C,
-    pinned: bool,
-) -> AppResult<Vec<String>> {
-    let rows = load_bucket(db, pinned).await?;
-    match build_chain_order(&rows) {
-        Ok(order) => Ok(order),
-        Err(_) => repair_bucket_chain(db, pinned, &rows).await,
-    }
-}
-
-async fn repair_bucket_chain<C: ConnectionTrait>(
-    db: &C,
-    pinned: bool,
-    rows: &[quotes::Model],
-) -> AppResult<Vec<String>> {
-    let mut sorted = rows.to_vec();
-    sorted.sort_by(|a, b| {
-        b.published_at
-            .cmp(&a.published_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    let ids: Vec<String> = sorted.iter().map(|q| q.id.clone()).collect();
-    apply_chain(db, pinned, &ids).await?;
-    Ok(ids)
-}
-
-pub async fn full_feed_order<C: ConnectionTrait>(db: &C) -> AppResult<Vec<String>> {
-    let mut ids = chain_order_for_bucket(db, true).await?;
-    ids.extend(chain_order_for_bucket(db, false).await?);
-    Ok(ids)
-}
-
-pub async fn ordered_approved_quotes<C: ConnectionTrait>(
-    db: &C,
-    person_id: Option<i64>,
-    q: Option<&str>,
-    pinned: Option<bool>,
-) -> AppResult<Vec<quotes::Model>> {
-    let mut finder = quotes::Entity::find()
-        .filter(quotes::Column::Status.eq(quotes::status::APPROVED))
-        .filter(quotes::Column::PersonId.is_not_null());
-    if let Some(pid) = person_id {
-        finder = finder.filter(quotes::Column::PersonId.eq(pid));
-    }
-    if let Some(pinned) = pinned {
-        finder = finder.filter(quotes::Column::Pinned.eq(pinned));
-    }
-    if let Some(q) = q.filter(|s| !s.is_empty()) {
-        finder = finder.filter(quote_search_condition(db, q).await?);
-    }
-    let rows = finder.all(db).await?;
-    let allowed: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
-
-    let mut ordered = Vec::new();
-    let buckets: Vec<bool> = match pinned {
-        Some(p) => vec![p],
-        None => vec![true, false],
-    };
-    for bucket_pinned in buckets {
-        let order = chain_order_for_bucket(db, bucket_pinned).await?;
-        for id in order {
-            if allowed.contains(&id) {
-                if let Some(row) = rows.iter().find(|r| r.id == id) {
-                    ordered.push(row.clone());
-                }
-            }
-        }
-    }
-    Ok(ordered)
-}
-
-pub async fn apply_chain<C: ConnectionTrait>(
-    db: &C,
-    pinned: bool,
-    ids: &[String],
-) -> AppResult<()> {
-    for (i, id) in ids.iter().enumerate() {
-        let after = if i == 0 {
-            None
-        } else {
-            Some(ids[i - 1].clone())
-        };
-        let before = if i + 1 < ids.len() {
-            Some(ids[i + 1].clone())
-        } else {
-            None
-        };
-        let Some(row) = quotes::Entity::find_by_id(id.clone()).one(db).await? else {
-            continue;
-        };
-        if row.pinned != pinned {
-            return Err(AppError::bad_request("重排列表与置顶状态不一致"));
-        }
-        let mut am: quotes::ActiveModel = row.into();
-        am.place_after_id = Set(after);
-        am.place_before_id = Set(before);
-        am.update(db).await?;
-    }
-    Ok(())
-}
-
-pub async fn remove_from_chain<C: ConnectionTrait>(db: &C, quote: &quotes::Model) -> AppResult<()> {
-    if quote.status != quotes::status::APPROVED {
-        return Ok(());
-    }
-    let prev = quote.place_after_id.clone();
-    let next = quote.place_before_id.clone();
-    if let Some(ref pid) = prev {
-        if let Some(row) = quotes::Entity::find_by_id(pid.clone()).one(db).await? {
-            let mut am: quotes::ActiveModel = row.into();
-            am.place_before_id = Set(next.clone());
-            am.update(db).await?;
-        }
-    }
-    if let Some(ref nid) = next {
-        if let Some(row) = quotes::Entity::find_by_id(nid.clone()).one(db).await? {
-            let mut am: quotes::ActiveModel = row.into();
-            am.place_after_id = Set(prev.clone());
-            am.update(db).await?;
-        }
-    }
-    let mut am: quotes::ActiveModel = quote.clone().into();
-    am.place_after_id = Set(None);
-    am.place_before_id = Set(None);
-    am.update(db).await?;
-    Ok(())
-}
-
-async fn set_neighbors<C: ConnectionTrait>(
-    db: &C,
-    id: &str,
-    after: Option<String>,
-    before: Option<String>,
-) -> AppResult<()> {
-    let Some(row) = quotes::Entity::find_by_id(id.to_string()).one(db).await? else {
-        return Err(AppError::not_found("言论不存在"));
-    };
-    let mut am: quotes::ActiveModel = row.into();
-    am.place_after_id = Set(after);
-    am.place_before_id = Set(before);
-    am.update(db).await?;
-    Ok(())
-}
-
-pub async fn insert_by_anchor<C: ConnectionTrait>(
-    db: &C,
-    quote_id: &str,
-    pinned: bool,
-    before_id: Option<&str>,
-    after_id: Option<&str>,
-) -> AppResult<()> {
-    if before_id.is_some() && after_id.is_some() {
-        return Err(AppError::bad_request("只能指定排在某条前面或后面其中之一"));
-    }
-    let anchor_id = before_id.or(after_id).unwrap();
-    if anchor_id == quote_id {
-        return Err(AppError::bad_request("不能相对自己排序"));
-    }
-
-    let quote = quotes::Entity::find_by_id(quote_id.to_string())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::not_found("言论不存在"))?;
-
-    if quote.status != quotes::status::APPROVED {
-        return Err(AppError::bad_request("只能调整已通过的言论"));
-    }
-    if quote.pinned != pinned {
-        return Err(AppError::bad_request("置顶状态与参考言论不一致"));
-    }
-
-    remove_from_chain(db, &quote).await?;
-
-    let anchor = quotes::Entity::find_by_id(anchor_id.to_string())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::bad_request("参考言论不存在，或与当前置顶状态不一致"))?;
-    if anchor.status != quotes::status::APPROVED || anchor.pinned != pinned {
-        return Err(AppError::bad_request(
-            "参考言论不存在，或与当前置顶状态不一致",
-        ));
-    }
-
-    if before_id.is_some() {
-        let prev = anchor.place_after_id.clone();
-        set_neighbors(db, quote_id, prev.clone(), Some(anchor.id.clone())).await?;
-        if let Some(ref pid) = prev {
-            set_neighbors(
-                db,
-                pid,
-                quotes::Entity::find_by_id(pid.clone())
-                    .one(db)
-                    .await?
-                    .map(|r| r.place_after_id)
-                    .flatten(),
-                Some(quote_id.to_string()),
-            )
-            .await?;
-        }
-        set_neighbors(
-            db,
-            &anchor.id,
-            Some(quote_id.to_string()),
-            anchor.place_before_id.clone(),
-        )
-        .await?;
-    } else {
-        let next = anchor.place_before_id.clone();
-        set_neighbors(db, quote_id, Some(anchor.id.clone()), next.clone()).await?;
-        set_neighbors(
-            db,
-            &anchor.id,
-            anchor.place_after_id.clone(),
-            Some(quote_id.to_string()),
-        )
-        .await?;
-        if let Some(ref nid) = next {
-            set_neighbors(
-                db,
-                nid,
-                Some(quote_id.to_string()),
-                quotes::Entity::find_by_id(nid.clone())
-                    .one(db)
-                    .await?
-                    .map(|r| r.place_before_id)
-                    .flatten(),
-            )
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-pub async fn insert_by_time<C: ConnectionTrait>(db: &C, quote_id: &str) -> AppResult<()> {
-    let quote = quotes::Entity::find_by_id(quote_id.to_string())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::not_found("言论不存在"))?;
-    if quote.status != quotes::status::APPROVED {
-        return Err(AppError::bad_request("只能调整已通过的言论"));
-    }
-
-    remove_from_chain(db, &quote).await?;
-
-    let bucket = load_bucket(db, quote.pinned).await?;
-    let anchor = bucket
-        .iter()
-        .filter(|q| q.id != quote.id)
-        .filter(|q| {
-            q.published_at > quote.published_at
-                || (q.published_at == quote.published_at && q.id > quote.id)
-        })
-        .min_by(|a, b| {
-            a.published_at
-                .cmp(&b.published_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-
-    if let Some(target) = anchor {
-        insert_by_anchor(db, quote_id, quote.pinned, None, Some(&target.id)).await
-    } else {
-        insert_at_head(db, quote_id, quote.pinned).await
-    }
-}
-
-async fn insert_at_head<C: ConnectionTrait>(db: &C, quote_id: &str, pinned: bool) -> AppResult<()> {
-    let bucket = load_bucket(db, pinned).await?;
-    let old_head = bucket
-        .iter()
-        .find(|q| q.id != quote_id && q.place_after_id.is_none());
-    if let Some(head) = old_head {
-        set_neighbors(db, quote_id, None, Some(head.id.clone())).await?;
-        set_neighbors(
-            db,
-            &head.id,
-            Some(quote_id.to_string()),
-            head.place_before_id.clone(),
-        )
-        .await?;
-    } else {
-        set_neighbors(db, quote_id, None, None).await?;
-    }
-    Ok(())
-}
-
-pub async fn place_quote<C: ConnectionTrait>(
-    db: &C,
-    quote_id: &str,
-    pinned: bool,
-    before_id: Option<String>,
-    after_id: Option<String>,
-) -> AppResult<()> {
-    match (before_id.as_deref(), after_id.as_deref()) {
-        (None, None) => insert_by_time(db, quote_id).await,
-        (b, a) => insert_by_anchor(db, quote_id, pinned, b, a).await,
-    }
-}
-
-pub async fn reorder_approved<C: ConnectionTrait>(db: &C, page_ids: &[String]) -> AppResult<()> {
-    if page_ids.is_empty() {
-        return Ok(());
-    }
-    let unique: HashSet<&str> = page_ids.iter().map(|s| s.as_str()).collect();
-    if unique.len() != page_ids.len() {
-        return Err(AppError::bad_request("重排列表不能有重复"));
-    }
-
-    let feed_ids = full_feed_order(db).await?;
-    for id in page_ids {
-        if !feed_ids.iter().any(|fid| fid == id) {
-            return Err(AppError::bad_request("只能重排已通过的言论"));
-        }
-    }
-
-    let slots: Vec<usize> = feed_ids
-        .iter()
-        .enumerate()
-        .filter(|(_, id)| unique.contains(id.as_str()))
-        .map(|(i, _)| i)
-        .collect();
-    if slots.len() != page_ids.len() {
-        return Err(AppError::bad_request(
-            "重排列表与当前顺序不一致，请刷新后重试",
-        ));
-    }
-
-    let mut ids = feed_ids;
-    for (slot, id) in slots.into_iter().zip(page_ids.iter()) {
-        ids[slot] = id.clone();
-    }
-
-    let rows = quotes::Entity::find()
-        .filter(quotes::Column::Status.eq(quotes::status::APPROVED))
-        .all(db)
-        .await?;
-    let pinned_ids: Vec<String> = ids
-        .iter()
-        .filter(|id| rows.iter().any(|r| r.id == **id && r.pinned))
-        .cloned()
-        .collect();
-    let normal_ids: Vec<String> = ids
-        .iter()
-        .filter(|id| rows.iter().any(|r| r.id == **id && !r.pinned))
-        .cloned()
-        .collect();
-
-    apply_chain(db, true, &pinned_ids).await?;
-    apply_chain(db, false, &normal_ids).await?;
-    Ok(())
-}
-
-pub async fn move_in_chain<C: ConnectionTrait>(db: &C, quote_id: &str, up: bool) -> AppResult<()> {
-    let quote = quotes::Entity::find_by_id(quote_id.to_string())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::not_found("言论不存在"))?;
-    if quote.status != quotes::status::APPROVED {
-        return Err(AppError::bad_request("只能调整已通过的言论"));
-    }
-
-    let mut order = chain_order_for_bucket(db, quote.pinned).await?;
-    let pos = order
-        .iter()
-        .position(|id| id == quote_id)
-        .ok_or_else(|| AppError::bad_request("语录不在当前链中"))?;
-    let target = if up {
-        if pos == 0 {
-            return Err(AppError::bad_request("已经在最前"));
-        }
-        pos - 1
-    } else if pos + 1 >= order.len() {
-        return Err(AppError::bad_request("已经在最后"));
-    } else {
-        pos + 1
-    };
-    order.swap(pos, target);
-    apply_chain(db, quote.pinned, &order).await
-}
-
-pub async fn on_pinned_changed<C: ConnectionTrait>(
-    db: &C,
-    quote_id: &str,
-    new_pinned: bool,
-    before_id: Option<String>,
-    after_id: Option<String>,
-) -> AppResult<()> {
-    let quote = quotes::Entity::find_by_id(quote_id.to_string())
-        .one(db)
-        .await?
-        .ok_or_else(|| AppError::not_found("言论不存在"))?;
-    remove_from_chain(db, &quote).await?;
-    if before_id.is_some() || after_id.is_some() {
-        let mut am: quotes::ActiveModel = quotes::Entity::find_by_id(quote_id.to_string())
-            .one(db)
-            .await?
-            .ok_or_else(|| AppError::not_found("言论不存在"))?
-            .into();
-        am.pinned = Set(new_pinned);
-        am.update(db).await?;
-        insert_by_anchor(
-            db,
-            quote_id,
-            new_pinned,
-            before_id.as_deref(),
-            after_id.as_deref(),
-        )
-        .await
-    } else {
-        let mut am: quotes::ActiveModel = quote.into();
-        am.pinned = Set(new_pinned);
-        am.update(db).await?;
-        insert_by_time(db, quote_id).await
-    }
+    Ok(utc
+        .with_nanosecond(utc.timestamp_subsec_micros() * 1000)
+        .unwrap())
 }
 
 pub fn parse_published_at(
     raw: Option<&str>,
     now: DateTime<FixedOffset>,
 ) -> AppResult<DateTime<FixedOffset>> {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+    let at = match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
-            DateTime::parse_from_rfc3339(raw).map_err(|_| AppError::bad_request("发布时间无效"))
+            DateTime::parse_from_rfc3339(raw).map_err(|_| AppError::bad_request("发布时间无效"))?
         }
-        None => Ok(now),
+        None => now,
+    };
+    normalized_time(at)
+}
+
+pub fn search_text<C: ColumnTrait>(column: C, q: &str) -> SimpleExpr {
+    let literal = q
+        .trim()
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_");
+    Expr::col((column.entity_name(), column))
+        .like(sea_orm::sea_query::LikeExpr::new(format!("%{literal}%")).escape('!'))
+}
+
+pub fn quote_search_condition(q: &str, include_proposal: bool) -> Condition {
+    let people = persons::Entity::find()
+        .select_only()
+        .column(persons::Column::Id)
+        .filter(search_text(persons::Column::Name, q));
+    use sea_orm::QueryTrait;
+    let mut cond = Condition::any()
+        .add(search_text(quotes::Column::Content, q))
+        .add(quotes::Column::PersonId.in_subquery(people.into_query()));
+    if include_proposal {
+        cond = cond.add(search_text(quotes::Column::ProposedPersonName, q));
     }
+    cond
+}
+
+pub fn approved() -> Select<quotes::Entity> {
+    quotes::Entity::find()
+        .filter(quotes::Column::Status.eq(quotes::status::APPROVED))
+        .filter(quotes::Column::PersonId.is_not_null())
+}
+
+pub fn published() -> Select<quotes::Entity> {
+    approved().filter(quotes::Column::PublishedAt.lte(Utc::now().fixed_offset()))
+}
+
+pub fn by_rank(query: Select<quotes::Entity>) -> Select<quotes::Entity> {
+    query
+        .order_by_desc(quotes::Column::Pinned)
+        .order_by_asc(quotes::Column::DisplayRank)
+        .order_by_asc(quotes::Column::Id)
+}
+
+fn bucket(pinned: bool, id: &str) -> Select<quotes::Entity> {
+    approved()
+        .filter(quotes::Column::Pinned.eq(pinned))
+        .filter(quotes::Column::Id.ne(id))
+}
+
+pub async fn validate_anchor<C: ConnectionTrait>(
+    db: &C,
+    id: &str,
+    pinned: bool,
+    before: Option<&str>,
+    after: Option<&str>,
+    public: bool,
+) -> AppResult<Option<i64>> {
+    if before.is_some() && after.is_some() {
+        return Err(AppError::bad_request("只能指定排在某条前面或后面其中之一"));
+    }
+    let Some(anchor) = before.or(after) else {
+        return Ok(None);
+    };
+    if id == anchor {
+        return Err(AppError::bad_request("不能相对自己排序"));
+    }
+    let mut query = bucket(pinned, id).filter(quotes::Column::Id.eq(anchor));
+    if public {
+        query = query.filter(quotes::Column::PublishedAt.lte(Utc::now().fixed_offset()));
+    }
+    query
+        .one(db)
+        .await?
+        .and_then(|q| q.display_rank)
+        .map(Some)
+        .ok_or_else(|| AppError::bad_request("参考言论不可用或置顶状态不一致，请重新选择位置"))
+}
+
+async fn set_rank<C: ConnectionTrait>(db: &C, id: &str, rank: i64) -> AppResult<()> {
+    quotes::Entity::update_many()
+        .filter(quotes::Column::Id.eq(id))
+        .col_expr(quotes::Column::DisplayRank, Expr::value(rank))
+        .exec(db)
+        .await?;
+    Ok(())
+}
+
+fn between(left: Option<i64>, right: Option<i64>) -> Option<i64> {
+    match (left, right) {
+        (None, None) => Some(0),
+        (Some(l), None) => l.checked_add(GAP),
+        (None, Some(r)) => r.checked_sub(GAP),
+        (Some(l), Some(r)) if i128::from(r) - i128::from(l) > 1 => Some(l.midpoint(r)),
+        _ => None,
+    }
+}
+
+// Caller holds the revision row until commit. Adjacent ranks normally leave
+// enough space for a single-row insert. Re-space only when a gap is exhausted.
+pub async fn placement_rank<C: ConnectionTrait>(
+    db: &C,
+    id: &str,
+    pinned: bool,
+    at: DateTime<FixedOffset>,
+    before: Option<&str>,
+    after: Option<&str>,
+) -> AppResult<i64> {
+    for _ in 0..2 {
+        let mut boundary = validate_anchor(db, id, pinned, before, after, false).await?;
+        if boundary.is_none() {
+            boundary = bucket(pinned, id)
+                .filter(quotes::Column::PublishedAt.gt(at))
+                .order_by_asc(quotes::Column::PublishedAt)
+                .order_by_desc(quotes::Column::DisplayRank)
+                .one(db)
+                .await?
+                .and_then(|q| q.display_rank);
+        }
+        let (left, right) = match (before, boundary) {
+            (Some(_), Some(r)) => {
+                let l = bucket(pinned, id)
+                    .filter(quotes::Column::DisplayRank.lt(r))
+                    .order_by_desc(quotes::Column::DisplayRank)
+                    .one(db)
+                    .await?
+                    .and_then(|q| q.display_rank);
+                (l, Some(r))
+            }
+            (_, l) => {
+                let mut q = bucket(pinned, id);
+                if let Some(l) = l {
+                    q = q.filter(quotes::Column::DisplayRank.gt(l));
+                }
+                (
+                    l,
+                    q.order_by_asc(quotes::Column::DisplayRank)
+                        .one(db)
+                        .await?
+                        .and_then(|q| q.display_rank),
+                )
+            }
+        };
+        if let Some(value) = between(left, right) {
+            return Ok(value);
+        }
+        let ids = bucket(pinned, id)
+            .select_only()
+            .column(quotes::Column::Id)
+            .order_by_asc(quotes::Column::DisplayRank)
+            .into_tuple::<String>()
+            .all(db)
+            .await?;
+        tracing::info!(pinned, count = ids.len(), "re-spacing quote ranks");
+        for (index, key) in ids.iter().enumerate() {
+            set_rank(db, key, (index as i64 - ids.len() as i64 / 2) * GAP).await?;
+        }
+    }
+    Err(AppError::conflict("排序已变化，请刷新后重试"))
+}
+
+pub async fn reorder_approved<C: ConnectionTrait>(db: &C, ids: &[String]) -> AppResult<()> {
+    if ids.is_empty() || ids.len() > 200 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(AppError::bad_request("请提供 1 到 200 条不重复的语录"));
+    }
+    let rows = by_rank(approved().filter(quotes::Column::Id.is_in(ids.iter().cloned())))
+        .select_only()
+        .columns([
+            quotes::Column::Id,
+            quotes::Column::Pinned,
+            quotes::Column::DisplayRank,
+        ])
+        .into_tuple::<(String, bool, i64)>()
+        .all(db)
+        .await?;
+    if rows.len() != ids.len() {
+        return Err(AppError::bad_request("只能重排已绑定人物且已通过的语录"));
+    }
+    let pins: HashMap<_, _> = rows.iter().map(|(id, pin, _)| (id, *pin)).collect();
+    for ((old, pin, rank), id) in rows.iter().zip(ids) {
+        if pins.get(id) != Some(pin) {
+            return Err(AppError::bad_request(
+                "不能跨置顶分组拖拽，请通过编辑修改置顶状态",
+            ));
+        }
+        if old != id {
+            set_rank(db, id, *rank).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn move_in_chain<C: ConnectionTrait>(
+    db: &C,
+    quote: &quotes::Model,
+    up: bool,
+) -> AppResult<()> {
+    let rank = quote
+        .display_rank
+        .filter(|_| quote.person_id.is_some())
+        .ok_or_else(|| AppError::bad_request("该语录无法移动"))?;
+    let mut q = bucket(quote.pinned, &quote.id);
+    let now = Utc::now().fixed_offset();
+    q = if quote.published_at > now {
+        q.filter(quotes::Column::PublishedAt.gt(now))
+    } else {
+        q.filter(quotes::Column::PublishedAt.lte(now))
+    };
+    let c = quotes::Column::DisplayRank;
+    let peer = if up {
+        q.filter(c.lt(rank)).order_by_desc(c)
+    } else {
+        q.filter(c.gt(rank)).order_by_asc(c)
+    }
+    .one(db)
+    .await?
+    .ok_or_else(|| {
+        AppError::bad_request(if up {
+            "已经在最前"
+        } else {
+            "已经在最后"
+        })
+    })?;
+    set_rank(
+        db,
+        &quote.id,
+        peer.display_rank
+            .ok_or_else(|| AppError::conflict("顺序需要刷新"))?,
+    )
+    .await?;
+    set_rank(db, &peer.id, rank).await
 }

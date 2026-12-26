@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link as RouterLink, useNavigate, useLocation } from 'react-router-dom'
 import {
   Box,
+  Alert,
   Button,
   CircularProgress,
   Link,
@@ -10,8 +11,9 @@ import {
   TextField,
   Typography,
 } from '@mui/material'
+import { ApiError } from '../../api/client'
 import { adminApi } from '../../api'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 export default function LoginPage() {
   const navigate = useNavigate()
@@ -19,6 +21,8 @@ export default function LoginPage() {
   const toast = useToast()
   const from = (location.state as { from?: string } | null)?.from ?? '/admin/quotes/review'
 
+  const [retry, setRetry] = useState(0)
+  const [error, setError] = useState('')
   const [checking, setChecking] = useState(true)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -26,6 +30,8 @@ export default function LoginPage() {
 
   useEffect(() => {
     let cancelled = false
+    setError('')
+    setChecking(true)
     ;(async () => {
       try {
         const status = await adminApi.bootstrapStatus()
@@ -34,14 +40,11 @@ export default function LoginPage() {
           navigate('/admin/setup', { replace: true })
           return
         }
-      } catch {
-        /* treat as already initialized */
-      }
-      try {
         await adminApi.me()
         if (!cancelled) navigate(from, { replace: true })
-      } catch {
-        /* show login */
+      } catch (err) {
+        if (!cancelled && !(err instanceof ApiError && err.status === 401))
+          setError(err instanceof ApiError ? err.message : '暂时无法验证登录状态')
       } finally {
         if (!cancelled) setChecking(false)
       }
@@ -49,7 +52,7 @@ export default function LoginPage() {
     return () => {
       cancelled = true
     }
-  }, [from, navigate])
+  }, [from, navigate, retry])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -72,6 +75,17 @@ export default function LoginPage() {
       </Box>
     )
   }
+
+  if (error)
+    return (
+      <Alert
+        severity="error"
+        sx={{ m: 3 }}
+        action={<Button onClick={() => setRetry((r) => r + 1)}>重试</Button>}
+      >
+        {error}
+      </Alert>
+    )
 
   return (
     <Box sx={{ maxWidth: 420, mx: 'auto', mt: 8, px: 2 }}>
@@ -100,7 +114,13 @@ export default function LoginPage() {
           </Button>
         </Stack>
         <Box sx={{ mt: 2, textAlign: 'center' }}>
-          <Link component={RouterLink} to="/" underline="hover" variant="body2" color="text.secondary">
+          <Link
+            component={RouterLink}
+            to="/"
+            underline="hover"
+            variant="body2"
+            color="text.secondary"
+          >
             返回首页
           </Link>
         </Box>

@@ -1,6 +1,6 @@
 # 神人网
 
-收录逆天言论的站点：React + MUI 前台，Rust（Axum + SeaORM）**纯 API** 后端。同一套迁移同时支持 **SQLite（开发）** 与 **MySQL（生产）**。后端不托管任何前端页面；前台用 Vite 开发，生产由 Nginx / Pages 等单独部署。
+神人网用 React 和 MUI 展示语录、接收投稿并管理审核。Rust 后端通过 Axum 和 SeaORM 提供 API，支持 SQLite 和 MySQL。前端使用 Vite 开发，生产环境由 Nginx 或 Pages 等静态服务托管。
 
 ## 目录
 
@@ -37,7 +37,15 @@ docker compose up -d --build
 docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --build
 ```
 
-两库使用同一套 `sea-orm-migration`，无 SQLite-only / MySQL-only SQL。
+内置 MySQL 使用 `MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE` 和 `MYSQL_ROOT_PASSWORD`。在首次初始化数据卷前更换示例密码。应用优先读取显式的 `DATABASE_URL`。账号或密码含 URL 保留字符时，给应用提供经过百分号编码的完整连接串，给 MySQL 服务提供原始值。修改已有数据卷的环境变量不会自动修改库内账号。
+
+### 从旧版升级
+
+1. 停止全部旧版写入进程，备份数据库和头像目录，确认备份可恢复。SQLite 使用一致性备份，避免仅复制正在使用的主文件。先在隔离的备份副本演练升级，写入新数据前，在副本上执行只读的 [`preview_order.sql`](backend/migration/preview_order.sql)。它列出每组已通过语录的新旧相邻 ID，`review` 表示原链有变动，需对照备份核实。`person_id` 为空的记录还需重新绑定。保留原库备份直至确认顺序和内容。
+2. 先启动一个新版实例。迁移会在库内建立排序字段、分页版本和会话版本。SQLite 会把旧发布时间转换成 UTC，MySQL 采用 `DATETIME(6)`，历史上已经丢失的小数秒无法恢复。迁移耗时随语录数量增长。
+3. 检查 `GET /health/ready` 是否返回 `204`，再核对已公开、定时、待绑定三个队列以及原有置顶顺序，最后启动其他新版实例。数据库不可用时就绪检查会返回 `503`。
+4. 如果旧版 SQLite 在换表时中断，程序会优先使用结构明确的原表恢复，暂存表保留为 `quotes_interrupted_backup`。来源不明确时会中止升级，请保留表和备份供核对。原排序链不完整时保留原指针，按仍能追踪的片段生成顺序。
+5. 新排序无法无损转换回旧链表。回退时停掉新版并恢复升级前数据库与头像备份。请勿混用新旧实例。
 
 ## 后端
 
@@ -74,13 +82,13 @@ watchexec -e rs,toml -r cargo run
 | `BIND_ADDR` | `127.0.0.1:3000` | 监听地址。非 loopback 时 Cookie 默认 `Secure` |
 | `UPLOADS_DIR` | `uploads` | 头像目录（相对 backend cwd；不能是 `/` 或盘符根） |
 | `LOG_ENABLED` | `true` | 是否启用控制台、系统文件和管理员审计日志。支持 `true/false`、`1/0`、`yes/no` |
-| `LOG_LEVEL` | `info` | 最低日志等级：`error` / `warn` / `info` / `debug` / `trace` |
+| `LOG_LEVEL` | `info` | 普通日志最低等级，可选 `error` / `warn` / `info` / `debug` / `trace` |
 | `LOG_TIMEZONE` | `UTC` | 日志时间及文件名日期使用的 IANA 时区名，例如 `Asia/Hong_Kong` |
 | `COOKIE_SECURE` | 随监听地址 | 显式 `true`/`false` 可覆盖；非 127.0.0.1/`::1` 默认 `true` |
 | `COOKIE_SAMESITE` | `Lax` | `Lax` / `Strict` / `None`（跨站前端用 `None`，且须 HTTPS） |
 | `SESSION_TTL_SECS` | `43200` | 管理端会话空闲过期（秒） |
 | `CORS_ORIGINS` | （空） | 额外允许的前端 Origin，逗号分隔。`http://localhost:*` 与 `http://127.0.0.1:*` 始终允许 |
-| `REQUEST_TIMEOUT_SECS` | `15` | 请求超时 |
+| `REQUEST_TIMEOUT_SECS` | `15` | 请求超时秒数。进入数据库提交阶段后等待提交结果 |
 | `MAX_CONCURRENCY` | `256` | 同时处理的请求上限 |
 | `RATE_LIMIT_TRUST_PROXY` | `false` | `true` 时用 `CF-Connecting-IP` 或 `X-Forwarded-For` 最左一跳 |
 | `RATE_LIMIT_HOME` / `_WINDOW` | `120` / `60` | 公开 GET `/api/site`、`/quotes`、`/persons` |
@@ -91,7 +99,7 @@ watchexec -e rs,toml -r cargo run
 
 ### 系统日志
 
-日志启用时同时输出到控制台和文件。通用运行及 HTTP 摘要写入 `data/logs/system-YYYY-MM-DD-NNN.log`，登录、退出和后台写操作写入 `data/logs/admin/audit-YYYY-MM-DD-NNN.log`。审计日志不会重复写入系统文件。
+日志启用时同时输出到控制台和文件。即使普通日志级别为 `warn` 或 `error`，管理员审计文件仍会记录成功和失败。通用运行及 HTTP 摘要写入 `data/logs/system-YYYY-MM-DD-NNN.log`，登录、退出和后台写操作写入 `data/logs/admin/audit-YYYY-MM-DD-NNN.log`。审计日志不会重复写入系统文件。
 
 每个文件最大 `1 MiB`，达到上限后递增三位分段号；日期按 `LOG_TIMEZONE` 计算。程序启动和跨日首次写入时自动清理 30 天前、且符合上述命名规则的日志。日志初始化失败会阻止启动，运行期写盘失败则降级到 `stderr`。
 
@@ -103,6 +111,7 @@ watchexec -e rs,toml -r cargo run
 
 ```powershell
 npm install
+npm --prefix frontend ci
 cargo install watchexec-cli   # 若尚未安装
 .\scripts\dev.ps1
 # 或
@@ -112,6 +121,8 @@ npm run dev
 - 前台：`npm --prefix frontend run dev`（`VITE_API_URL` 为空时，`/api` 与 `/uploads` proxy 到 `127.0.0.1:3000`）
 - 后台：`watchexec -e rs,toml -r --cwd backend cargo run`（只提供 API，不返回 HTML）
 
+Node.js 使用 22.13 或更高版本。只启动后端可在根目录运行 `npm run dev:backend:once`，与热重载使用同一工作目录。
+
 前台与管理后台均支持跟随系统、浅色和深色三种外观模式。默认跟随系统，手动选择会保存在浏览器中；原有深色外观作为夜间模式保留。
 
 ### 前端环境变量
@@ -120,7 +131,7 @@ Vite 会在**构建时**写入 `VITE_*`（Cloudflare Pages 在项目环境变量
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `VITE_API_URL` | 开发为空；生产 `https://api.shenren.de5.net` | API 源站，不要带路径。空 = 同源（走 Vite proxy）。末尾 `/` 可有可无 |
+| `VITE_API_URL` | 开发和生产均为空 | API 源站，不带路径。留空使用同源，生产时配置反向代理 |
 
 本地覆盖：复制 `frontend/.env.example` 为 `frontend/.env.development.local`，不要提交。
 
@@ -136,11 +147,11 @@ $env:LOG_TIMEZONE = "Asia/Hong_Kong"
 cargo run --release
 ```
 
-前台：`npm --prefix frontend run build`（读取 `frontend/.env.production` 的 `VITE_API_URL`），产物交给 Nginx / Cloudflare Pages，不要再塞进 Axum。
+在仓库根目录运行 `npm --prefix frontend ci && npm --prefix frontend run build`。将 `frontend/dist` 部署到静态服务器，设置前端路由回退到 `index.html`。同源部署时需要代理 `/api` 和 `/uploads`。
 
-Pages 构建示例：根目录，输出 `frontend/dist`，命令 `npm --prefix frontend ci && npm --prefix frontend run build`。项目环境变量设 `VITE_API_URL=https://api.shenren.de5.net` 可覆盖文件默认值。前后端不同源时，后端必须把 Pages Origin 写进 `CORS_ORIGINS`，并设 `COOKIE_SAMESITE=None`（管理端 Cookie 才能跨站带上）。
+使用单独 API 源站时，在前端构建环境设置 `VITE_API_URL=https://api.example.com`，把前台准确的 Origin（含协议与非默认端口）写入后端 `CORS_ORIGINS`。跨站使用 Cookie 时需要 HTTPS、`COOKIE_SAMESITE=None` 和 `COOKIE_SECURE=true`。浏览器仍可能限制第三方 Cookie。Compose 默认启用 Secure，纯 HTTP 本地调试时可配 `COOKIE_SECURE=false` 和 `COOKIE_SAMESITE=Lax`。
 
-或 Docker（API 镜像，默认连宿主机 MySQL）：
+使用 Docker 部署 API 时，下面的命令默认连接宿主机 MySQL。
 
 ```bash
 export DATABASE_URL=mysql://user:pass@host.docker.internal:3306/shenren
@@ -161,12 +172,16 @@ npm --prefix e2e ci
 npm test
 ```
 
-浏览器用例只在 CI 跑（`.github/workflows/test.yml` 会装 Chromium 并执行 `npm run test:ci`）。Test 工作流还会从旧版数字语录 ID 结构开始，分别在 SQLite 与 MySQL 8.4 上插入测试数据并执行完整迁移。
+测试启动器从 `backend/target/debug` 运行当前版本二进制，每次创建独立的 `e2e/.tmp/runtime-<UUID>` 目录和新 SQLite 库。服务退出后仅清理本次运行的目录（包括测试会话、日志和上传文件）。端口被占用时可通过 `E2E_API_URL` 指定其他本机空闲端口。保持 `E2E_REUSE_SERVER` 关闭，避免在日常开发服务上写入测试数据。
+
+迁移测试必须使用专用空库。从 `backend/` 运行 `cargo test --locked -p migration --test migrations`，设置 `TEST_DATABASE_URL` 指向空 SQLite 文件或专用 MySQL 空库。不设置时所有迁移测试使用独立的 SQLite 内存库。重复测试请重新建立专用空库。
+
+本地 MySQL 业务测试使用 `127.0.0.1:3306` 的专用空库 `shenren_test_e2e`，在执行 `npm test` 前设置 `E2E_MYSQL=1` 和 `E2E_MYSQL_PASSWORD`。可通过 `E2E_MYSQL_USER`、`E2E_MYSQL_PORT` 和 `E2E_MYSQL_DATABASE` 选择专用账号、端口和含 `_test_` 的库名。启动器会检查测试库为空，禁止对生产服务执行。故障注入用例会另外启动隔离的 SQLite 实例。
 
 ## CI
 
-- **Test**（`.github/workflows/test.yml`）：每次提交跑上述 API + 浏览器 e2e。
-- **Build**（`.github/workflows/build.yml`）：Linux 二进制 + Docker 镜像推 GHCR。
+- `test.yml` 在 SQLite 与 MySQL 8.4 专用空库上验证历史迁移和业务行为，执行 Rust、前端 lint、生产构建和 E2E 类型检查。浏览器只在 CI 通过 `npm --prefix e2e run test:ci` 与 API 一起运行。
+- `build.yml` 复用同一提交的测试工作流，成功后才构建 Linux 二进制和镜像。
 
 | 事件 | 推镜像 | 镜像 tag | MySQL 冒烟 | Release 附件 |
 |------|--------|----------|------------|--------------|
@@ -175,9 +190,16 @@ npm test
 | **任意 Release**（含预发布） | 会 | **Release 的 tag 名**（正式版另打 `latest`） | 会 | 会 |
 | 预发布改为正式版 | 会 | 补打 `latest` | 会 | 会 |
 
-开发镜像只保留最近 10 个。删除前会对照 Release 的 tag 名和名称，命中的以及 `latest` 不删。Fork PR 不推 GHCR。
+开发镜像默认保留最近 10 个。发布完成后按仓库串行清理，删除前重新读取版本及 Release 保护名单。标签变化、状态不明、命中保护名单或含 `latest` 的版本都会保留。`DRY_RUN=true` 仅预览清理候选项。Fork PR 不推 GHCR。
 
 镜像：`ghcr.io/<owner>/<repo>`。手动运行可取消「Use Compose MySQL」以跳过探测。
+
+## 发布、排序和引用
+
+- 旧数据、新增语录及投稿都遵循相同公开规则。只有审核通过、已绑定人物且发布时间已到的语录才会出现在首页、检索、外部列表和随机接口。时间按 RFC3339 传入，转换为 UTC，年份为 1000 至 9999，最多保留微秒。页面按浏览器本地时间显示。每次读取根据当前时间判断，无需额外定时任务。
+- 置顶与普通语录分别排序。省略 `published_at` 时新增使用服务端时间，编辑保留原时间。只改正文保留手工位置。更改时间、置顶分组或设置 `clear_position=true` 时按时间重新插入。用 `place_before_id` 或 `place_after_id` 选择同组参考项，二者互斥。
+- 分页从 1 开始。站点语录每页最多 200 条，人物和外部 API 每页最多 100 条。公开语录响应含 `version`，跨页变化时从第一页重新获取。后台移动、排序、审核通过和修改可附上对应列表的 `revision`，过期返回 `409`。排序成功会返回新版本。
+- 引用保存插入时的姓名、人物 ID 和正文快照。正文按 Markdown 处理，保留代码及普通比较符，过滤 HTML 标签，链接协议限制为 HTTP、HTTPS 和 mailto。
 
 ## 站点 API
 
@@ -185,11 +207,11 @@ npm test
 |------|------|------|
 | GET | `/api/site` | 站点信息（含 `allow_propose_person`） |
 | GET | `/api/quotes?page=&page_size=` | 已通过言论（与首页展示顺序一致） |
-| GET | `/api/persons` | 神人列表（投稿下拉） |
+| GET | `/api/persons` | 神人列表，支持 `q`、`limit` 和 `page` |
 | POST | `/api/submissions` | 投稿（按 IP 内存限流） |
 | GET | `/uploads/...` | 头像静态文件 |
 
-投稿提出新神人时可传 `proposed_person_qq`。管理端创建或更新神人、审核时可在 multipart 中传 `qq`，JSON 审核也支持 `qq`。服务端只保存以下 QQ 头像 CDN 链接，不保存 QQ 号，也不会下载头像文件：
+投稿提出新神人时可传 `proposed_person_qq`。管理端创建或更新神人、审核时可在 multipart 中传 `qq`，JSON 审核也支持 `qq`。**头像链接含完整 QQ 号，公开页面和 API 的访问者都能看到。** 投稿、新增或更换 QQ 头像、审核采用提议的 QQ 头像时均需显式传入 `qq_public_confirmed=true`。应用保存 CDN 地址。
 
 ```text
 https://q2.qlogo.cn/headimg_dl?dst_uin=<QQ>&spec=0
@@ -227,7 +249,7 @@ curl -H "Authorization: Bearer srk_xxx" \
 每个 Key 可独立设置：
 
 - 滑动窗口频率 `N / window_seconds`，留空表示不限。
-- 总额度，留空表示无限；使用量持久化到数据库，可由管理员重置。
+- 总额度只在成功返回至少一条语录的 GET 上扣一次。HEAD、空页、404、服务端错误和超时均不扣。使用量持久化到数据库，留空不限额。频率限制单独按请求计算，重命名或重置累计用量不会清空频率窗口。
 - IP 白名单，支持精确 IP 和 CIDR。
 - 来源域名白名单，按 hostname 匹配并忽略协议、端口、大小写和末尾点；`example.com` 精确匹配，`*.example.com` 只匹配子域。
 - 单实例并发上限。频率与并发状态保存在当前进程内，多实例部署时各实例独立计算。
@@ -247,10 +269,18 @@ curl -H "Authorization: Bearer srk_xxx" \
 | POST | `/api/admin/api-keys/:id/reset-usage` | 重置 Key 的持久化使用量 |
 | GET/PUT | `/api/admin/settings` | 系统设置中的站点配置 |
 | GET/PUT | `/api/admin/captcha` | 人机验证厂商与账号修改验证开关 |
-| CRUD | `/api/admin/admins` | 管理员（不可删光最后一个；删自己时若仍有他人则允许并注销） |
-| GET | `/api/admin/quotes` | 审核列表 |
-| POST | `/api/admin/quotes/:id/approve` | multipart：新神人需 `avatar`，或 `person_id` 绑定 |
-| POST | `/api/admin/quotes/:id/approve-json` | JSON 绑定已有神人 / 已有 `person_id` 直接通过 |
-| POST | `/api/admin/quotes/:id/reject` | 驳回 |
+| GET/POST | `/api/admin/admins` | 列表和新增，仅超级管理员 |
+| PUT/DELETE | `/api/admin/admins/:id/role`、`/api/admin/admins/:id` | 修改角色或删除。禁止修改自己角色、删除自己或移除最后一位超管 |
+| POST | `/api/admin/persons/:id/transfer` | 传 `target_id` 转移全部状态的语录。仍有关联的删除返回 `409` 和数量 |
+| GET/POST | `/api/admin/quotes` | 列表和新增。列表 `status` 可选 `pending`、`rejected`、`unbound`、`approved`、`scheduled` |
+| PUT/DELETE | `/api/admin/quotes/:id` | 修改、重新绑定或删除，绑定保留审核状态 |
+| POST | `/api/admin/quotes/reorder` | 传 `ids` 和可选版本，按页内原位置重排 |
+| POST | `/api/admin/quotes/:id/move` | 传 `direction` 为 `up` 或 `down` |
+| POST | `/api/admin/quotes/:id/approve`、`approve-json` | multipart 或 JSON。可传 `person_id`、新人物名称、时间和插入位置。头像文件可选 |
+| POST | `/api/admin/quotes/:id/reject`、`resubmit` | 驳回待审记录，或将驳回记录重新送审。重复决定返回 `409` |
 
-密码使用 Argon2。修改当前账号时必须提交当前密码；新密码留空表示只修改用户名。超级管理员可在“系统设置 → 人机验证”中开启账号修改验证，开启后超级管理员和普通管理员修改自己的账号都必须额外提交验证码。
+头像支持 JPEG、PNG、GIF 和 WebP，最大 5 MiB，宽高各不超过 4096 像素。创建时未提供头像会生成姓名首字头像。编辑时留空保留原图，传 `reset_avatar=true` 可恢复首字头像。
+
+账号、站点设置、验证码配置和 API Key 管理由超级管理员维护，普通管理员也可修改自己的账号。用户名为 1 至 64 个字符，新密码为 6 至 128 个字符且不能全为空白，按 Unicode 码点计数。密码使用 Argon2。修改账号时必须提交当前密码，空新密码表示只改用户名。改密成功后所有设备重新登录。会话使用进程内存，多实例部署需保持会话粘性。
+
+验证码设置只返回 `secret_configured`。保留原私钥时传 `keep_secret=true`，并保持厂商和站点密钥不变。切换厂商或站点密钥时必须提交新的私钥。配置厂商后投稿需要人机验证，账号修改验证由独立开关控制。

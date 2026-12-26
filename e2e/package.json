@@ -10,6 +10,7 @@
   "devDependencies": {
     "@playwright/test": "^1.55.0",
     "@types/node": "^24.13.3",
+    "mysql2": "^3.27.0",
     "typescript": "~6.0.2"
   }
 }

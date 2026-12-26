@@ -24,7 +24,7 @@ export const publicApi = {
     page = 1,
     pageSize = 20,
     personId?: number,
-    extras?: { q?: string; pinned?: boolean; recent?: boolean },
+    extras?: { q?: string; pinned?: boolean; recent?: boolean; signal?: AbortSignal },
   ) => {
     const q = new URLSearchParams()
     q.set('page', String(page))
@@ -33,13 +33,14 @@ export const publicApi = {
     if (extras?.q?.trim()) q.set('q', extras.q.trim())
     if (extras?.pinned != null) q.set('pinned', String(extras.pinned))
     if (extras?.recent) q.set('recent', 'true')
-    return apiJson<Paginated<Quote>>(`/api/quotes?${q}`)
+    return apiJson<Paginated<Quote>>(`/api/quotes?${q}`, { signal: extras?.signal })
   },
 
-  getPersons: (q?: string, limit = 50) => {
+  getPersons: (q?: string, limit = 50, page = 1) => {
     const params = new URLSearchParams()
     if (q) params.set('q', q)
     params.set('limit', String(limit))
+    params.set('page', String(page))
     return apiJson<Person[] | { items: Person[] }>(`/api/persons?${params}`)
   },
 
@@ -85,6 +86,7 @@ export const adminApi = {
       q?: string
       pinned?: boolean
       recent?: boolean
+      signal?: AbortSignal
     } = {},
   ) => {
     const q = new URLSearchParams()
@@ -94,16 +96,23 @@ export const adminApi = {
     if (params.q?.trim()) q.set('q', params.q.trim())
     if (params.pinned != null) q.set('pinned', String(params.pinned))
     if (params.recent) q.set('recent', 'true')
-    return apiJson<Paginated<Quote>>(`/api/admin/quotes?${q}`)
+    return apiJson<Paginated<Quote>>(`/api/admin/quotes?${q}`, { signal: params.signal })
   },
 
   approveQuote: (
     id: string,
     body?: {
+      revision?: number
       person_id?: number
       create_person_name?: string
       qq?: string
       avatar_url?: string
+      qq_public_confirmed?: boolean
+      published_at?: string
+      clear_position?: boolean
+      place_before_id?: string
+      place_after_id?: string
+      reset_avatar?: boolean
     },
   ) =>
     apiJson<Quote>(`/api/admin/quotes/${id}/approve-json`, {
@@ -115,6 +124,8 @@ export const adminApi = {
   approveQuoteWithAvatar: (id: string, form: FormData) =>
     apiForm<Quote>(`/api/admin/quotes/${id}/approve`, form),
 
+  resubmitQuote: (id: string) =>
+    apiJson<Quote>(`/api/admin/quotes/${id}/resubmit`, { method: 'POST' }),
   rejectQuote: (id: string) =>
     apiJson<Quote>(`/api/admin/quotes/${id}/reject`, { method: 'POST', body: {} }),
 
@@ -124,27 +135,27 @@ export const adminApi = {
   updateQuote: (id: string, body: QuoteWrite) =>
     apiJson<Quote & { message?: string }>(`/api/admin/quotes/${id}`, { method: 'PUT', body }),
 
-  moveQuote: (id: string, direction: 'up' | 'down') =>
+  moveQuote: (id: string, direction: 'up' | 'down', revision?: number) =>
     apiJson<Quote & { message?: string }>(`/api/admin/quotes/${id}/move`, {
       method: 'POST',
-      body: { direction },
+      body: { direction, revision },
     }),
 
-  reorderQuotes: (ids: string[]) =>
-    apiJson<{ message?: string }>('/api/admin/quotes/reorder', {
+  reorderQuotes: (ids: string[], revision?: number) =>
+    apiJson<{ message?: string; revision: number }>('/api/admin/quotes/reorder', {
       method: 'POST',
-      body: { ids },
+      body: { ids, revision },
     }),
 
   deleteQuote: (id: string) =>
     apiJson<{ message?: string }>(`/api/admin/quotes/${id}`, { method: 'DELETE' }),
 
   // Persons
-  listPersons: (params: { page?: number; page_size?: number } = {}) => {
+  listPersons: (params: { page?: number; page_size?: number; signal?: AbortSignal } = {}) => {
     const q = new URLSearchParams()
     q.set('page', String(params.page ?? 1))
     q.set('page_size', String(params.page_size ?? 20))
-    return apiJson<Paginated<Person>>(`/api/admin/persons?${q}`)
+    return apiJson<Paginated<Person>>(`/api/admin/persons?${q}`, { signal: params.signal })
   },
 
   createPerson: (form: FormData) => apiForm<Person>('/api/admin/persons', form),
@@ -152,8 +163,13 @@ export const adminApi = {
   updatePerson: (id: number, form: FormData) =>
     apiForm<Person>(`/api/admin/persons/${id}`, form, 'PUT'),
 
-  deletePerson: (id: number) =>
-    apiJson<void>(`/api/admin/persons/${id}`, { method: 'DELETE' }),
+  transferPerson: (id: number, target_id: number) =>
+    apiJson<{ message: string; transferred: number }>(`/api/admin/persons/${id}/transfer`, {
+      method: 'POST',
+      body: { target_id },
+    }),
+
+  deletePerson: (id: number) => apiJson<void>(`/api/admin/persons/${id}`, { method: 'DELETE' }),
 
   // Settings
   getSettings: () => apiJson<SiteInfo>('/api/admin/settings'),
@@ -164,7 +180,18 @@ export const adminApi = {
   getCaptcha: () => apiJson<CaptchaSettings>('/api/admin/captcha'),
 
   updateCaptcha: (body: Pick<CaptchaSettings, 'providers' | 'account_update_enabled'>) =>
-    apiJson<CaptchaSettings>('/api/admin/captcha', { method: 'PUT', body }),
+    apiJson<CaptchaSettings>('/api/admin/captcha', {
+      method: 'PUT',
+      body: {
+        account_update_enabled: body.account_update_enabled,
+        providers: body.providers.map(({ provider, site_key, secret, secret_configured }) => ({
+          provider,
+          site_key,
+          secret: secret?.trim() || undefined,
+          keep_secret: secret_configured && !secret?.trim(),
+        })),
+      },
+    }),
 
   // Admins
   listAdmins: () => apiJson<Admin[] | { items: Admin[] }>('/api/admin/admins'),
@@ -181,8 +208,7 @@ export const adminApi = {
       body: { role },
     }),
 
-  deleteAdmin: (id: number) =>
-    apiJson<void>(`/api/admin/admins/${id}`, { method: 'DELETE' }),
+  deleteAdmin: (id: number) => apiJson<void>(`/api/admin/admins/${id}`, { method: 'DELETE' }),
 
   listApiKeys: () => apiJson<ApiKey[]>('/api/admin/api-keys'),
 

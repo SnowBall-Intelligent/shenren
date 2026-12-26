@@ -2,11 +2,11 @@ import { defineConfig, devices } from '@playwright/test'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { API, WEB } from './helpers/env'
+import { adminAuthFile } from './helpers/test-runtime'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.join(here, '..')
-const adminAuthFile = path.join(here, '.auth/admin.json')
-const reuseExistingServer = process.env.E2E_REUSE_SERVER === 'true'
+const browserCI = !!process.env.CI && process.env.npm_lifecycle_event === 'test:ci'
 
 export default defineConfig({
   globalSetup: './global-setup.ts',
@@ -18,14 +18,7 @@ export default defineConfig({
   workers: process.env.CI ? 1 : undefined,
   reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
   webServer: [
-    {
-      command: 'node e2e/scripts/start-api.mjs',
-      cwd: root,
-      url: `${API}/api/site`,
-      timeout: 180_000,
-      reuseExistingServer,
-    },
-    ...(process.env.CI
+    ...(browserCI
       ? [
           {
             command: 'npx vite --host 127.0.0.1 --port 5173 --strictPort',
@@ -55,7 +48,7 @@ export default defineConfig({
         storageState: adminAuthFile,
       },
     },
-    ...(process.env.CI
+    ...(browserCI
       ? [
           {
             name: 'web',

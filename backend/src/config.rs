@@ -80,8 +80,8 @@ impl Config {
             cookie_same_site,
             cors_origins,
             db_max_connections,
-            session_ttl_secs: env_u64("SESSION_TTL_SECS", 12 * 60 * 60),
-            request_timeout_secs: env_u64("REQUEST_TIMEOUT_SECS", 15),
+            session_ttl_secs: env_u64("SESSION_TTL_SECS", 12 * 60 * 60).clamp(1, 315360000),
+            request_timeout_secs: env_u64("REQUEST_TIMEOUT_SECS", 15).clamp(1, 86400),
             max_concurrency: env_u32("MAX_CONCURRENCY", 256) as usize,
             rate_limit_trust_proxy: env_bool("RATE_LIMIT_TRUST_PROXY", false),
             rate_limit_home: (
@@ -242,7 +242,7 @@ fn parse_log_timezone(raw: Option<&str>) -> Result<Tz, String> {
         .unwrap_or("UTC");
     value
         .parse::<Tz>()
-        .map_err(|_| format!("LOG_TIMEZONE 不是有效的 IANA 时区名: {value}"))
+        .map_err(|_| "LOG_TIMEZONE 不是有效的 IANA 时区名".to_string())
 }
 
 #[cfg(test)]

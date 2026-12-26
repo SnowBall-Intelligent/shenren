@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import MyLocationIcon from '@mui/icons-material/MyLocation'
 import CloseIcon from '@mui/icons-material/Close'
 import {
@@ -21,8 +21,8 @@ interface QuoteTimelineProps {
   onLocate: (index: number) => void
 }
 
-const MARKER_SLOT_HEIGHT = 10
-const MAX_VISIBLE_MARKERS = 25
+const RAIL_HEIGHT = 250
+const OVERSCAN = 16
 
 function markerWidth(distance: number, mobile: boolean) {
   const widths = mobile ? [19, 16, 13, 10, 8] : [26, 21, 17, 14, 12]
@@ -53,19 +53,32 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
   const theme = useTheme()
   const mobile = useMediaQuery(theme.breakpoints.down('sm'))
   const railRef = useRef<HTMLDivElement | null>(null)
-  const markerRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const slot = mobile ? 28 : 22
+  const [scrollTop, setScrollTop] = useState(0)
+  const [focused, setFocused] = useState<number | null>(null)
+  const count = Math.ceil(RAIL_HEIGHT / slot) + OVERSCAN * 2
+  const first = Math.min(
+    Math.max(0, quotes.length - count),
+    Math.max(0, Math.floor(scrollTop / slot) - OVERSCAN),
+  )
+  const indexes = Array.from(
+    { length: Math.min(count, quotes.length - first) },
+    (_, n) => first + n,
+  )
+  if (focused != null && focused < quotes.length && !indexes.includes(focused))
+    indexes.push(focused)
   const [previewIndex, setPreviewIndex] = useState<number | null>(null)
   const railInteractionRef = useRef(false)
   const interactionTimerRef = useRef<number | null>(null)
   const scrollFrameRef = useRef(0)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const rail = railRef.current
-    const marker = markerRefs.current[activeIndex]
-    if (!rail || !marker) return
-    const centered = marker.offsetTop + marker.offsetHeight / 2 - rail.clientHeight / 2
+    if (!rail || railInteractionRef.current) return
+    const centered = (activeIndex + 0.5) * slot - rail.clientHeight / 2
     rail.scrollTop = Math.max(0, centered)
-  }, [activeIndex])
+    setScrollTop(rail.scrollTop)
+  }, [activeIndex, slot])
 
   useEffect(() => {
     if (!mobile) {
@@ -89,33 +102,52 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
     }, 180)
   }
 
-  const selectCenteredMarker = () => {
-    const rail = railRef.current
-    if (!mobile || !rail || !railInteractionRef.current) return
-    const center = rail.scrollTop + rail.clientHeight / 2
-    let closestIndex = 0
-    let closestDistance = Number.POSITIVE_INFINITY
-    markerRefs.current.slice(0, quotes.length).forEach((marker, index) => {
-      if (!marker) return
-      const distance = Math.abs(marker.offsetTop + marker.offsetHeight / 2 - center)
-      if (distance < closestDistance) {
-        closestDistance = distance
-        closestIndex = index
-      }
-    })
-    setPreviewIndex(closestIndex)
-    markRailInteraction()
-  }
-
   const handleRailScroll = () => {
-    if (!mobile || !railInteractionRef.current || scrollFrameRef.current) return
+    if (scrollFrameRef.current) return
     scrollFrameRef.current = window.requestAnimationFrame(() => {
       scrollFrameRef.current = 0
-      selectCenteredMarker()
+      const rail = railRef.current
+      if (!rail) return
+      setScrollTop(rail.scrollTop)
+      if (!mobile || !railInteractionRef.current) return
+      const centered = Math.floor((rail.scrollTop + rail.clientHeight / 2) / slot)
+      setPreviewIndex(Math.max(0, Math.min(quotes.length - 1, centered)))
+      markRailInteraction()
     })
+  }
+
+  const markerKey = (event: KeyboardEvent, index: number) => {
+    if (event.key === 'Escape') {
+      setPreviewIndex(null)
+      return
+    }
+    const next =
+      event.key === 'ArrowDown'
+        ? index + 1
+        : event.key === 'ArrowUp'
+          ? index - 1
+          : event.key === 'Home'
+            ? 0
+            : event.key === 'End'
+              ? quotes.length - 1
+              : null
+    if (next == null || next < 0 || next >= quotes.length) return
+    event.preventDefault()
+    const rail = railRef.current
+    if (!rail) return
+    markRailInteraction()
+    rail.scrollTop = Math.max(0, (next + 0.5) * slot - rail.clientHeight / 2)
+    setScrollTop(rail.scrollTop)
+    setFocused(next)
+    window.requestAnimationFrame(() =>
+      rail
+        .querySelector<HTMLButtonElement>('[data-index="' + next + '"]')
+        ?.focus({ preventScroll: true }),
+    )
   }
 
   const handleMarker = (index: number) => {
+    railInteractionRef.current = false
     if (mobile) {
       setPreviewIndex(index)
     } else {
@@ -128,6 +160,7 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
   }
 
   const locatePreview = () => {
+    railInteractionRef.current = false
     if (previewIndex != null) onLocate(previewIndex)
     closePreview()
   }
@@ -146,7 +179,7 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
           top: { xs: 72, sm: 80 },
           alignSelf: 'start',
           width: '100%',
-          maxHeight: `min(${MARKER_SLOT_HEIGHT * MAX_VISIBLE_MARKERS}px, calc(100vh - 96px))`,
+          maxHeight: `min(${RAIL_HEIGHT}px, calc(100vh - 96px))`,
           overflowY: 'auto',
           overflowX: 'hidden',
           overscrollBehavior: 'contain',
@@ -159,8 +192,9 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
         onKeyDown={markRailInteraction}
         onScroll={handleRailScroll}
       >
-        <Stack spacing={0} sx={{ alignItems: 'flex-start' }}>
-          {quotes.map((quote, index) => {
+        <Box sx={{ position: 'relative', height: quotes.length * slot }}>
+          {indexes.map((index) => {
+            const quote = quotes[index]
             const active = index === activeIndex
             const selected = index === focusIndex
             const distance = Math.abs(index - focusIndex)
@@ -168,9 +202,11 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
             const marker = (
               <Box
                 key={quote.id}
-                ref={(node: HTMLButtonElement | null) => {
-                  markerRefs.current[index] = node
-                }}
+                data-index={index}
+                onKeyDown={(event) => markerKey(event, index)}
+                onFocus={() => setFocused(index)}
+                onBlur={() => setFocused(null)}
+                tabIndex={index === (focused ?? activeIndex) ? 0 : -1}
                 component="button"
                 type="button"
                 aria-label={label}
@@ -183,7 +219,10 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
                   border: 0,
                   bgcolor: 'transparent',
                   width: '100%',
-                  height: MARKER_SLOT_HEIGHT,
+                  position: 'absolute',
+                  left: 0,
+                  top: index * slot,
+                  height: slot,
                   p: 0,
                   display: 'flex',
                   alignItems: 'center',
@@ -227,10 +266,10 @@ export default function QuoteTimeline({ quotes, activeIndex, onLocate }: QuoteTi
               </Tooltip>
             )
           })}
-        </Stack>
+        </Box>
       </Box>
 
-      {mobile && previewIndex != null ? (
+      {mobile && previewIndex != null && quotes[previewIndex] ? (
         <Paper
           elevation={10}
           data-testid="timeline-mobile-preview"

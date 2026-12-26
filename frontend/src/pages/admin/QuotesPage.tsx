@@ -7,12 +7,19 @@ import {
   useSensors,
   type DragEndEvent,
 } from '@dnd-kit/core'
-import { SortableContext, arrayMove, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import {
   Alert,
-  Autocomplete,
-  Avatar,
+  Tabs,
+  Tab,
+  FormControlLabel,
+  Checkbox,
   Box,
   Button,
   CircularProgress,
@@ -25,7 +32,6 @@ import {
   MenuItem,
   Select,
   Stack,
-  TablePagination,
   TextField,
   Typography,
   IconButton,
@@ -36,239 +42,363 @@ import DeleteIcon from '@mui/icons-material/Delete'
 import ArrowUpwardIcon from '@mui/icons-material/ArrowUpward'
 import ArrowDownwardIcon from '@mui/icons-material/ArrowDownward'
 import DragIndicatorIcon from '@mui/icons-material/DragIndicator'
-import { adminApi, normalizePersons, publicApi } from '../../api'
+import { adminApi } from '../../api'
 import type { Person, Quote } from '../../api/types'
-import { ApiError, nameInitial, qqAvatarUrl, uploadUrl } from '../../api/client'
+import { ApiError } from '../../api/client'
 import QuoteMarkdown from '../../components/QuoteMarkdown'
 import QuoteCreateDialog from './QuoteCreateDialog'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
+
+import { useSearchParams } from 'react-router-dom'
+import { useAdminPage } from '../../components/useAdminPage'
+import AdminPagination from '../../components/AdminPagination'
+import { PersonPicker } from '../../components/RemotePicker'
+import AvatarFields from '../../components/AvatarFields'
+import {
+  appendAvatar,
+  type AvatarDraft,
+  needsConfirmation,
+  validateAvatar,
+} from '../../utils/avatar'
+import { lengthOf } from '../../utils/validation'
+import QuotePlaceFields from '../../components/QuotePlaceFields'
+import { fromDatetimeLocal, toDatetimeLocal } from '../../utils/quoteTime'
+
+const queues = {
+  pending: '待审核',
+  rejected: '已驳回',
+  unbound: '待绑定',
+  approved: '已公开',
+  scheduled: '定时发布',
+}
+type Queue = keyof typeof queues
+const reviewQueues: Queue[] = ['pending', 'rejected', 'unbound']
+const listQueues: Queue[] = ['approved', 'scheduled']
 
 export default function QuotesPage({ variant }: { variant: 'review' | 'list' }) {
-  const toast = useToast()
-  const isReview = variant === 'review'
-  const [quotes, setQuotes] = useState<Quote[]>([])
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
-  const [total, setTotal] = useState(0)
-  const [loading, setLoading] = useState(true)
-  const [persons, setPersons] = useState<Person[]>([])
-  const [approveTarget, setApproveTarget] = useState<Quote | null>(null)
-  const [createOpen, setCreateOpen] = useState(false)
-  const [editQuote, setEditQuote] = useState<Quote | null>(null)
+  const [params, setParams] = useSearchParams()
+  const options = variant === 'review' ? reviewQueues : listQueues
+  const current = options.find((s) => s === params.get('queue')) ?? options[0]
+  return (
+    <Box>
+      <Tabs
+        variant="scrollable"
+        allowScrollButtonsMobile
+        value={current}
+        onChange={(_, queue: Queue) => setParams({ queue })}
+        sx={{ mb: 2, borderBottom: 1, borderColor: 'divider' }}
+      >
+        {options.map((value) => (
+          <Tab key={value} value={value} label={queues[value]} />
+        ))}
+      </Tabs>
+      <QuoteQueue key={current} status={current} />
+    </Box>
+  )
+}
 
-  const load = useCallback(async (p = 1, size = pageSize) => {
-    setLoading(true)
+function QuoteQueue({ status }: { status: Queue }) {
+  const toast = useToast()
+  const [search, setSearch] = useState('')
+  const [query, setQuery] = useState('')
+  const load = useCallback(
+    (params: { page: number; page_size: number; signal: AbortSignal }) =>
+      adminApi.listQuotes({ ...params, status, q: query }),
+    [query, status],
+  )
+  const list = useAdminPage<Quote>(load)
+  const { items: quotes, error, loading, revision, refresh } = list
+  const [approveTarget, setApproveTarget] = useState<Quote | null>(null)
+  const [editing, setEditing] = useState<Quote | 'create' | null>(null)
+  const [busy, setBusy] = useState(false)
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
+  const canSort = status === 'approved' && !query && !busy && !loading
+  const canAdd = listQueues.includes(status)
+  const firstDue = status === 'scheduled' ? quotes[0]?.published_at : undefined
+  useEffect(() => {
+    if (!firstDue || loading || error || editing || approveTarget) return
+    const delay = Math.max(1000, new Date(firstDue).getTime() - Date.now() + 500)
+    if (delay > 2147483647) return
+    const timer = window.setTimeout(() => refresh(), delay)
+    return () => window.clearTimeout(timer)
+  }, [firstDue, loading, error, refresh, editing, approveTarget])
+
+  async function act(action: () => Promise<{ message?: string }>) {
+    if (busy || loading) return
+    setBusy(true)
     try {
-      const data = await adminApi.listQuotes({
-        status: isReview ? 'unapproved' : 'approved',
-        page: p,
-        page_size: size,
-      })
-      setQuotes(data.items)
-      setTotal(data.total)
-      setPage(data.page)
-      setPageSize(data.page_size)
+      const result = await action()
+      toast.fromSuccess(result)
     } catch (e) {
       toast.fromError(e)
     } finally {
-      setLoading(false)
-    }
-  }, [isReview, pageSize, toast])
-
-  useEffect(() => {
-    void load(1)
-  }, [load])
-
-  useEffect(() => {
-    publicApi
-      .getPersons(undefined, 100)
-      .then((d) => setPersons(normalizePersons(d)))
-      .catch(() => setPersons([]))
-  }, [])
-
-  const handleReject = async (id: string) => {
-    try {
-      await adminApi.rejectQuote(id)
-      await load(page)
-    } catch (e) {
-      toast.fromError(e)
+      refresh()
+      setBusy(false)
     }
   }
-
-  const handleApproveSimple = async (quote: Quote) => {
-    if (quote.person_id == null && quote.proposed_person_name) {
-      setApproveTarget(quote)
+  function drag({ active, over }: DragEndEvent) {
+    if (!canSort || !over || active.id === over.id) return
+    const from = quotes.findIndex((row) => row.id === active.id)
+    const to = quotes.findIndex((row) => row.id === over.id)
+    if (from < 0 || to < 0) return
+    if (!!quotes[from].pinned !== !!quotes[to].pinned) {
+      toast.info('只能在同一分组内拖拽，请在修改语录时切换置顶状态')
       return
     }
-    try {
-      await adminApi.approveQuote(quote.id)
-      await load(page)
-    } catch (e) {
-      toast.fromError(e)
-    }
+    const ids = arrayMove(quotes, from, to)
+      .filter((row) => row.pinned === quotes[from].pinned)
+      .map((row) => row.id)
+    void act(() => adminApi.reorderQuotes(ids, revision))
   }
-
-  const handleDelete = async (quote: Quote) => {
-    if (!window.confirm('确定删除这条语录？')) return
-    try {
-      const data = await adminApi.deleteQuote(quote.id)
-      toast.fromSuccess(data)
-      await load(page)
-    } catch (e) {
-      toast.fromError(e)
-    }
+  const afterEdit = () => {
+    refresh(editing === 'create' ? 1 : list.page)
+    setEditing(null)
   }
-
-  const handleMove = async (quote: Quote, direction: 'up' | 'down') => {
-    try {
-      const data = await adminApi.moveQuote(quote.id, direction)
-      toast.fromSuccess(data)
-      await load(page)
-    } catch (e) {
-      toast.fromError(e)
-    }
-  }
-
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }))
-
-  const handleDragEnd = async (event: DragEndEvent) => {
-    const { active, over } = event
-    if (!over || active.id === over.id) return
-    const oldIndex = quotes.findIndex((q) => q.id === active.id)
-    const newIndex = quotes.findIndex((q) => q.id === over.id)
-    if (oldIndex < 0 || newIndex < 0) return
-    const next = arrayMove(quotes, oldIndex, newIndex)
-    setQuotes(next)
-    try {
-      const data = await adminApi.reorderQuotes(next.map((q) => q.id))
-      toast.fromSuccess(data)
-    } catch (e) {
-      toast.fromError(e)
-      await load(page)
-    }
-  }
-
   return (
-    <Box>
-      {!isReview ? (
-        <Stack direction="row" sx={{ mb: 2, justifyContent: 'flex-end' }}>
-          <Button variant="contained" onClick={() => setCreateOpen(true)}>
+    <>
+      <Stack
+        direction="row"
+        spacing={1}
+        sx={{ mb: 2, alignItems: 'center', flexWrap: 'wrap', rowGap: 1 }}
+      >
+        <Box
+          component="form"
+          sx={{ display: 'flex', gap: 1, flex: '1 1 250px' }}
+          onSubmit={(e) => {
+            e.preventDefault()
+            setQuery(search.trim())
+            refresh(1)
+          }}
+        >
+          <TextField
+            size="small"
+            label="搜索神人或内容"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            sx={{ flex: 1, minWidth: 0 }}
+          />
+          <Button type="submit" disabled={busy}>
+            搜索
+          </Button>
+        </Box>
+        {query && (
+          <Button
+            onClick={() => {
+              setSearch('')
+              setQuery('')
+              refresh(1)
+            }}
+          >
+            清空
+          </Button>
+        )}
+        {canAdd && (
+          <Button variant="contained" onClick={() => setEditing('create')}>
             添加语录
           </Button>
-        </Stack>
-      ) : null}
-
-      {loading ? (
+        )}
+      </Stack>
+      {status === 'approved' && (
+        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+          {query
+            ? '清空搜索后可以调整顺序。'
+            : '仅支持同组排序。需要置顶或取消置顶时，请修改语录。'}
+        </Typography>
+      )}
+      {status === 'scheduled' && (
+        <Alert severity="info" sx={{ mb: 2 }}>
+          以下语录已通过审核，将在指定时间公开，按发布时间从早到晚排列。
+        </Alert>
+      )}
+      {status === 'unbound' && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          这些语录缺少关联人物，暂不公开。绑定后保留原审核状态。
+        </Alert>
+      )}
+      {error ? (
+        <Alert severity="error" action={<Button onClick={() => refresh()}>重试</Button>}>
+          {error}
+        </Alert>
+      ) : loading ? (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}>
           <CircularProgress />
         </Box>
-      ) : quotes.length === 0 ? (
+      ) : !quotes.length ? (
         <Typography color="text.secondary">暂无记录</Typography>
       ) : (
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={(e) => void handleDragEnd(e)}>
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={drag}>
           <SortableContext items={quotes.map((q) => q.id)} strategy={verticalListSortingStrategy}>
             <Stack spacing={2}>
-              {quotes.map((q) => (
-                <SortableQuoteCard key={q.id} id={q.id} draggable={!isReview}>
-                  <Stack direction="row" spacing={1} sx={{ mb: 1, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <Typography variant="body2" color="text.secondary">
-                      {q.person?.name ?? q.proposed_person_name ?? '（无神人）'}
-                      {q.proposed_person_name && !q.person_id ? ' · 新神人提案' : ''}
-                      {isReview ? ` · ${q.status === 'rejected' ? '已驳回' : '待审'}` : ''}
+              {quotes.map((q, index) => (
+                <SortableQuoteCard key={q.id} id={q.id} draggable={canSort}>
+                  <Stack
+                    direction="row"
+                    sx={{ mb: 1, alignItems: 'center', flexWrap: 'wrap', gap: 1 }}
+                  >
+                    <Typography variant="body2" sx={{ overflowWrap: 'anywhere' }}>
+                      {q.person
+                        ? q.person.name + ' #' + q.person.id
+                        : q.proposed_person_name
+                          ? q.proposed_person_name + ' · 新神人提案'
+                          : '待绑定'}
                     </Typography>
-                    {!isReview && q.pinned ? <Chip size="small" label="置顶" color="primary" /> : null}
+                    {q.pinned && <Chip label="置顶" color="primary" size="small" />}
+                    {status === 'unbound' && q.status && (
+                      <Chip
+                        label={q.status === 'approved' ? '已通过' : queues[q.status]}
+                        size="small"
+                      />
+                    )}
                     <Typography variant="caption" color="text.secondary" sx={{ ml: 'auto' }}>
-                      {formatTime(isReview ? q.created_at : (q.published_at ?? q.created_at))}
+                      发布时间 {formatTime(q.published_at ?? q.created_at)}
                     </Typography>
                   </Stack>
-                  <Box sx={{ mb: 1 }}>
-                    <QuoteMarkdown content={q.content} />
-                  </Box>
-                  {q.source ? (
-                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
-                      来源：{q.source}
+                  <QuoteMarkdown content={q.content} />
+                  {q.source && (
+                    <Typography
+                      variant="caption"
+                      color="text.secondary"
+                      sx={{ display: 'block', overflowWrap: 'anywhere' }}
+                    >
+                      来源 · {q.source}
                     </Typography>
-                  ) : null}
-                  {isReview && q.status === 'pending' ? (
-                    <Stack direction="row" spacing={1}>
-                      <Button size="small" variant="contained" onClick={() => void handleApproveSimple(q)}>
-                        通过
+                  )}
+                  {reviewQueues.includes(status) && (
+                    <Box sx={{ mt: 1 }}>
+                      <Typography variant="caption" color="text.secondary">
+                        投稿时间 {formatTime(q.created_at)}
+                      </Typography>
+                      <PlacementSummary quote={q} />
+                    </Box>
+                  )}
+                  <Stack
+                    direction="row"
+                    sx={{ gap: 0.5, mt: 1, justifyContent: 'flex-end', flexWrap: 'wrap' }}
+                  >
+                    {status === 'pending' && (
+                      <>
+                        <Button
+                          size="small"
+                          variant="contained"
+                          disabled={busy}
+                          onClick={() => setApproveTarget(q)}
+                        >
+                          审核通过
+                        </Button>
+                        <Button
+                          size="small"
+                          color="error"
+                          disabled={busy}
+                          onClick={() => void act(() => adminApi.rejectQuote(q.id))}
+                        >
+                          驳回
+                        </Button>
+                      </>
+                    )}
+                    {status === 'rejected' && (
+                      <Button
+                        disabled={busy}
+                        onClick={() => void act(() => adminApi.resubmitQuote(q.id))}
+                      >
+                        重新送审
                       </Button>
-                      <Button size="small" color="error" variant="outlined" onClick={() => void handleReject(q.id)}>
-                        驳回
+                    )}
+                    {canSort && (
+                      <>
+                        <IconButton
+                          size="small"
+                          aria-label="上移"
+                          disabled={
+                            index === 0 ? list.page === 1 : quotes[index - 1].pinned !== q.pinned
+                          }
+                          onClick={() => void act(() => adminApi.moveQuote(q.id, 'up', revision))}
+                        >
+                          <ArrowUpwardIcon fontSize="small" />
+                        </IconButton>
+                        <IconButton
+                          size="small"
+                          aria-label="下移"
+                          disabled={
+                            index === quotes.length - 1
+                              ? list.page * list.pageSize >= list.total
+                              : quotes[index + 1].pinned !== q.pinned
+                          }
+                          onClick={() => void act(() => adminApi.moveQuote(q.id, 'down', revision))}
+                        >
+                          <ArrowDownwardIcon fontSize="small" />
+                        </IconButton>
+                      </>
+                    )}
+                    {status === 'unbound' ? (
+                      <Button disabled={busy} onClick={() => setEditing(q)}>
+                        绑定神人
                       </Button>
-                    </Stack>
-                  ) : null}
-                  {!isReview ? (
-                    <Stack direction="row" spacing={0.5} sx={{ justifyContent: 'flex-end' }}>
-                      <IconButton size="small" onClick={() => void handleMove(q, 'up')} aria-label="上移">
-                        <ArrowUpwardIcon fontSize="small" />
-                      </IconButton>
-                      <IconButton size="small" onClick={() => void handleMove(q, 'down')} aria-label="下移">
-                        <ArrowDownwardIcon fontSize="small" />
-                      </IconButton>
-                      <IconButton size="small" onClick={() => setEditQuote(q)} aria-label="修改">
-                        <EditIcon fontSize="small" />
-                      </IconButton>
-                      <IconButton size="small" color="error" onClick={() => void handleDelete(q)} aria-label="删除">
-                        <DeleteIcon fontSize="small" />
-                      </IconButton>
-                    </Stack>
-                  ) : null}
+                    ) : (
+                      q.person && (
+                        <IconButton
+                          size="small"
+                          disabled={busy}
+                          aria-label="修改"
+                          onClick={() => setEditing(q)}
+                        >
+                          <EditIcon fontSize="small" />
+                        </IconButton>
+                      )
+                    )}
+                    <IconButton
+                      size="small"
+                      disabled={busy}
+                      aria-label="删除"
+                      color="error"
+                      onClick={() => {
+                        if (window.confirm('确定删除这条语录？'))
+                          void act(() => adminApi.deleteQuote(q.id))
+                      }}
+                    >
+                      <DeleteIcon fontSize="small" />
+                    </IconButton>
+                  </Stack>
                 </SortableQuoteCard>
               ))}
             </Stack>
           </SortableContext>
         </DndContext>
       )}
+      <AdminPagination {...list} disabled={busy || loading} />
+      {editing && (
+        <QuoteCreateDialog
+          open
+          quote={editing === 'create' ? null : editing}
+          revision={revision}
+          onClose={() => {
+            if (editing !== 'create') refresh()
+            setEditing(null)
+          }}
+          onCreated={afterEdit}
+        />
+      )}
+      {approveTarget && (
+        <ApproveDialog
+          quote={approveTarget}
+          revision={revision}
+          onClose={() => {
+            setApproveTarget(null)
+            refresh()
+          }}
+        />
+      )}
+    </>
+  )
+}
 
-      <TablePagination
-        component="div"
-        count={total}
-        page={Math.max(0, page - 1)}
-        onPageChange={(_, next) => void load(next + 1, pageSize)}
-        rowsPerPage={pageSize}
-        onRowsPerPageChange={(e) => {
-          const size = parseInt(e.target.value, 10)
-          setPageSize(size)
-          void load(1, size)
-        }}
-        rowsPerPageOptions={[10, 20, 50]}
-        labelRowsPerPage="每页"
-        labelDisplayedRows={({ from, to, count }) =>
-          `${from}–${to} / ${count === -1 ? `超过 ${to}` : count}`
-        }
-      />
-
-      <ApproveDialog
-        quote={approveTarget}
-        persons={persons}
-        onClose={() => setApproveTarget(null)}
-        onDone={async () => {
-          setApproveTarget(null)
-          await load(page)
-        }}
-      />
-      <QuoteCreateDialog
-        open={createOpen}
-        persons={persons}
-        onClose={() => setCreateOpen(false)}
-        onCreated={async () => {
-          setCreateOpen(false)
-          await load(1)
-        }}
-      />
-      <QuoteCreateDialog
-        open={editQuote !== null}
-        quote={editQuote}
-        persons={persons}
-        onClose={() => setEditQuote(null)}
-        onCreated={async () => {
-          setEditQuote(null)
-          await load(page)
-        }}
-      />
-    </Box>
+function PlacementSummary({ quote }: { quote: Quote }) {
+  const target = quote.place_before_id ?? quote.place_after_id
+  return (
+    <Typography variant="body2" color="text.secondary" sx={{ overflowWrap: 'anywhere' }}>
+      {target
+        ? `投稿位置 · 排在「${quote.position_preview || '参考语录已不可用'}」${quote.place_before_id ? '前面' : '后面'}（${target}）`
+        : '投稿位置 · 按发布时间排序'}
+    </Typography>
   )
 }
 
@@ -288,6 +418,8 @@ function SortableQuoteCard({
   return (
     <Box
       ref={setNodeRef}
+      role="article"
+      data-quote-id={id}
       style={{
         transform: CSS.Transform.toString(transform),
         transition,
@@ -309,7 +441,7 @@ function SortableQuoteCard({
           {...attributes}
           {...listeners}
           aria-label="拖拽排序"
-          sx={{ cursor: 'grab', alignSelf: 'flex-start', mt: 0.25 }}
+          sx={{ cursor: 'grab', touchAction: 'none', alignSelf: 'flex-start', mt: 0.25 }}
         >
           <DragIndicatorIcon fontSize="small" />
         </IconButton>
@@ -329,204 +461,136 @@ function formatTime(iso: string) {
 
 function ApproveDialog({
   quote,
-  persons,
+  revision,
   onClose,
-  onDone,
 }: {
-  quote: Quote | null
-  persons: Person[]
+  quote: Quote
+  revision?: number
   onClose: () => void
-  onDone: () => Promise<void>
 }) {
-  const [mode, setMode] = useState<'bind' | 'create'>('create')
-  const [person, setPerson] = useState<Person | null>(null)
-  const [name, setName] = useState('')
-  const [avatar, setAvatar] = useState<File | null>(null)
-  const [avatarUrl, setAvatarUrl] = useState('')
-  const [qq, setQq] = useState('')
-  const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null)
+  const [mode, setMode] = useState<'create' | 'bind'>(quote.person ? 'bind' : 'create')
+  const [person, setPerson] = useState<Person | null>(quote.person)
+  const [name, setName] = useState(quote.proposed_person_name ?? '')
+  const [avatar, setAvatar] = useState<AvatarDraft>({
+    url: quote.proposed_person_avatar_url ?? undefined,
+  })
+  const original = toDatetimeLocal(quote.published_at ?? quote.created_at)
+  const [time, setTime] = useState(original)
+  const [anchor, setAnchor] = useState<Quote | null>(null)
+  const [place, setPlace] = useState<'before' | 'after'>(quote.place_after_id ? 'after' : 'before')
+  const [clear, setClear] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [formError, setFormError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (quote) {
-      setName(quote.proposed_person_name ?? '')
-      setPerson(null)
-      setAvatar(null)
-      setAvatarUrl('')
-      setQq('')
-      setFormError(null)
-      setMode('create')
-    }
-  }, [quote])
-
-  useEffect(() => {
-    if (!avatar) {
-      setPreviewObjectUrl(null)
-      return
-    }
-    const url = URL.createObjectURL(avatar)
-    setPreviewObjectUrl(url)
-    return () => URL.revokeObjectURL(url)
-  }, [avatar])
-
-  const previewSrc = previewObjectUrl
-    ?? qqAvatarUrl(qq)
-    ?? (avatarUrl.trim() || uploadUrl(quote?.proposed_person_avatar_url))
-
-  const submit = async () => {
-    if (!quote) return
-    setFormError(null)
+  const [error, setError] = useState('')
+  const [conflict, setConflict] = useState(false)
+  const toast = useToast()
+  const hasPosition = !!(quote.place_after_id || quote.place_before_id)
+  async function submit() {
+    const form = new FormData()
+    if (revision != null) form.set('revision', String(revision))
     if (mode === 'bind') {
-      if (!person) {
-        setFormError('请选择要绑定的神人')
-        return
-      }
-    } else if (!name.trim()) {
-      setFormError('请填写神人名称')
-      return
+      if (!person) return setError('请选择要绑定的神人')
+      form.set('person_id', String(person.id))
     } else {
-      const url = avatarUrl.trim()
-      if (url && !avatar && !/^https?:\/\//i.test(url)) {
-        setFormError('头像 URL 须以 http:// 或 https:// 开头')
-        return
-      }
-      if (qq.trim() && !qqAvatarUrl(qq)) {
-        setFormError('请输入 5-20 位、首位不为 0 的 QQ 号')
-        return
-      }
+      if (!name.trim() || lengthOf(name.trim()) > 128) return setError('名称需为 1 至 128 个字符')
+      const invalid = validateAvatar(avatar)
+      if (invalid) return setError(invalid)
+      form.set('create_person_name', name.trim())
+      appendAvatar(form, avatar)
     }
+    if (time !== original) {
+      const at = fromDatetimeLocal(time)
+      if (!at) return setError('请填写有效的发布时间')
+      form.set('published_at', at)
+    }
+    if (anchor) form.set(place === 'before' ? 'place_before_id' : 'place_after_id', anchor.id)
+    else if (clear) form.set('clear_position', 'true')
     setBusy(true)
     try {
-      if (mode === 'bind') {
-        await adminApi.approveQuote(quote.id, { person_id: person!.id })
-      } else if (avatar) {
-        const form = new FormData()
-        form.append('create_person_name', name.trim())
-        form.append('avatar', avatar)
-        await adminApi.approveQuoteWithAvatar(quote.id, form)
-      } else {
-        await adminApi.approveQuote(quote.id, {
-          create_person_name: name.trim(),
-          qq: qq.trim() || undefined,
-          avatar_url: avatarUrl.trim() || undefined,
-        })
-      }
-      await onDone()
+      const result = await adminApi.approveQuoteWithAvatar(quote.id, form)
+      toast.success(
+        result.published_at && Date.parse(result.published_at) > Date.now()
+          ? '已审核通过，进入定时发布队列'
+          : '审核已通过',
+      )
+      onClose()
     } catch (e) {
-      setFormError(e instanceof ApiError ? e.message : '通过失败')
+      setConflict(e instanceof ApiError && e.status === 409)
+      setError(e instanceof ApiError ? e.message : '审核失败，请重试')
     } finally {
       setBusy(false)
     }
   }
-
   return (
-    <Dialog open={!!quote} onClose={onClose} fullWidth maxWidth="sm">
-      <DialogTitle>审核通过 · 处理新神人</DialogTitle>
-      <DialogContent>
-        {formError ? (
-          <Alert severity="error" sx={{ mb: 2 }} onClose={() => setFormError(null)}>
-            {formError}
-          </Alert>
-        ) : null}
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          提案名称：{quote?.proposed_person_name}
-        </Typography>
-        <FormControl fullWidth sx={{ mb: 2 }}>
-          <InputLabel id="approve-mode">处理方式</InputLabel>
-          <Select
-            labelId="approve-mode"
-            label="处理方式"
-            value={mode}
-            onChange={(e) => setMode(e.target.value as 'bind' | 'create')}
-          >
-            <MenuItem value="create">创建新神人</MenuItem>
-            <MenuItem value="bind">绑定到已有神人</MenuItem>
-          </Select>
-        </FormControl>
-        {mode === 'bind' ? (
-          <Autocomplete
-            options={persons}
-            value={person}
-            onChange={(_, v) => setPerson(v)}
-            getOptionLabel={(o) => o.name}
-            isOptionEqualToValue={(a, b) => a.id === b.id}
-            renderOption={(props, option) => {
-              const { key, ...rest } = props
-              return (
-                <li key={key} {...rest}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                    <Avatar
-                      src={uploadUrl(option.avatar_url)}
-                      alt=""
-                      sx={{ width: 24, height: 24, fontSize: 12 }}
-                    >
-                      {nameInitial(option.name)}
-                    </Avatar>
-                    {option.name}
-                  </Box>
-                </li>
-              )
-            }}
-            renderInput={(params) => <TextField {...params} label="选择神人" />}
-          />
-        ) : (
-          <Stack spacing={2}>
-            <TextField label="神人名称" value={name} onChange={(e) => setName(e.target.value)} fullWidth />
-            <Button variant="outlined" component="label">
-              {avatar ? avatar.name : '上传头像（可选）'}
-              <input
-                type="file"
-                hidden
-                accept="image/*"
-                onChange={(e) => {
-                  setAvatar(e.target.files?.[0] ?? null)
-                  if (e.target.files?.[0]) {
-                    setAvatarUrl('')
-                    setQq('')
-                  }
-                }}
+    <Dialog open onClose={busy ? undefined : onClose} fullWidth maxWidth="sm">
+      <DialogTitle>审核通过</DialogTitle>
+      <DialogContent dividers>
+        <Stack spacing={2}>
+          <QuoteMarkdown content={quote.content} />
+          {!quote.person && (
+            <FormControl fullWidth>
+              <InputLabel id="approve-mode">处理方式</InputLabel>
+              <Select
+                labelId="approve-mode"
+                label="处理方式"
+                value={mode}
+                onChange={(e) => setMode(e.target.value as 'create' | 'bind')}
+              >
+                <MenuItem value="create">创建新神人</MenuItem>
+                <MenuItem value="bind">绑定到已有神人</MenuItem>
+              </Select>
+            </FormControl>
+          )}
+          {mode === 'bind' ? (
+            <PersonPicker value={person} onChange={setPerson} label="选择神人" required />
+          ) : (
+            <>
+              <TextField
+                label="神人名称"
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
               />
-            </Button>
-            <TextField
-              label="QQ 号获取头像（可选）"
-              value={qq}
-              onChange={(e) => {
-                setQq(e.target.value.replace(/\D/g, '').slice(0, 20))
-                if (e.target.value.trim()) {
-                  setAvatar(null)
-                  setAvatarUrl('')
-                }
-              }}
-              fullWidth
-              helperText="将保存 QQ 头像 CDN 链接，不保存 QQ 号。"
-              slotProps={{ htmlInput: { inputMode: 'numeric' } }}
+              <AvatarFields proposal value={avatar} onChange={setAvatar} name={name} />
+            </>
+          )}
+          <PlacementSummary quote={quote} />
+          {hasPosition && !anchor && (
+            <FormControlLabel
+              control={<Checkbox checked={clear} onChange={(_, v) => setClear(v)} />}
+              label="清除投稿位置，改按发布时间排序"
             />
-            <TextField
-              label="头像 URL（可选）"
-              value={avatarUrl}
-              onChange={(e) => {
-                setAvatarUrl(e.target.value)
-                if (e.target.value.trim()) {
-                  setAvatar(null)
-                  setQq('')
-                }
-              }}
-              fullWidth
-              placeholder="https://"
-              helperText="也可上传文件。都不填时将使用名称首字生成头像。"
-            />
-            <Box sx={{ display: 'flex', justifyContent: 'center' }}>
-              <Avatar src={previewSrc} alt={name} sx={{ width: 64, height: 64 }}>
-                {nameInitial(name)}
-              </Avatar>
-            </Box>
-          </Stack>
-        )}
+          )}
+          <QuotePlaceFields
+            source="admin"
+            pinnedOnly={!!quote.pinned}
+            anchor={anchor}
+            onAnchorChange={(v) => {
+              setAnchor(v)
+              setClear(false)
+            }}
+            place={place}
+            onPlaceChange={setPlace}
+            publishedAt={time}
+            onPublishedAtChange={setTime}
+            keepOrderHint="如需调整位置，请重新选择参考语录。未改动则沿用投稿位置。"
+            publishedHint="按本地时间填写。未改动则保留原始精度，未来时间将进入定时队列。"
+          />
+          {error && <Alert severity="error">{error}</Alert>}
+        </Stack>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>取消</Button>
-        <Button variant="contained" disabled={busy} onClick={() => void submit()}>
+        <Button disabled={busy} onClick={onClose}>
+          {conflict ? '关闭并刷新列表' : '取消'}
+        </Button>
+        <Button
+          variant="contained"
+          disabled={
+            busy ||
+            conflict ||
+            (mode === 'create' && needsConfirmation(avatar) && !avatar.confirmed)
+          }
+          onClick={() => void submit()}
+        >
           确认通过
         </Button>
       </DialogActions>

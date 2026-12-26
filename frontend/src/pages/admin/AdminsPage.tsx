@@ -1,3 +1,4 @@
+import { credentialError } from '../../utils/validation'
 import { useCallback, useEffect, useId, useState } from 'react'
 import { useOutletContext } from 'react-router-dom'
 import {
@@ -25,7 +26,7 @@ import EditOutlinedIcon from '@mui/icons-material/EditOutlined'
 import { adminApi, normalizeAdmins } from '../../api'
 import type { Admin, AdminMe, AdminRole } from '../../api/types'
 import { ApiError } from '../../api/client'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 const ROLE_LABELS: Record<AdminRole, string> = {
   super_admin: '超级管理员',
@@ -129,7 +130,11 @@ export default function AdminsPage() {
                 }}
               >
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Stack
+                    direction="row"
+                    spacing={1}
+                    sx={{ alignItems: 'center', flexWrap: 'wrap' }}
+                  >
                     <Typography sx={{ overflowWrap: 'anywhere' }}>
                       {admin.username}
                       {isSelf ? (
@@ -261,8 +266,9 @@ function CreateAdminDialog({
   }, [open])
 
   const submit = async () => {
-    if (!username.trim() || password.length < 6) {
-      onError('用户名必填，密码至少 6 位')
+    const invalid = credentialError(username, password)
+    if (invalid) {
+      onError(invalid)
       return
     }
     setBusy(true)

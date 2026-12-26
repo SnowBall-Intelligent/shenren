@@ -4,7 +4,6 @@
 services:
   mysql:
     image: mysql:8.4
-    container_name: shenren-mysql
     restart: unless-stopped
     environment:
       MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
@@ -12,14 +11,16 @@ services:
       MYSQL_USER: ${MYSQL_USER:-shenren}
       MYSQL_PASSWORD: ${MYSQL_PASSWORD:-shenren}
     ports:
-      - "${MYSQL_PORT:-3306}:3306"
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
     volumes:
       - shenren_mysql_data:/var/lib/mysql
     command:
       - --character-set-server=utf8mb4
       - --collation-server=utf8mb4_unicode_ci
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      test:
+        - CMD-SHELL
+        - 'MYSQL_PWD="$$MYSQL_PASSWORD" mysql --protocol=TCP -h 127.0.0.1 -u"$$MYSQL_USER" --database="$$MYSQL_DATABASE" --execute="SELECT 1" >/dev/null'
       interval: 5s
       timeout: 5s
       retries: 20
@@ -30,7 +31,7 @@ services:
       mysql:
         condition: service_healthy
     environment:
-      DATABASE_URL: ${DATABASE_URL:-mysql://shenren:shenren@mysql:3306/shenren}
+      DATABASE_URL: "${DATABASE_URL:-mysql://${MYSQL_USER:-shenren}:${MYSQL_PASSWORD:-shenren}@mysql:3306/${MYSQL_DATABASE:-shenren}}"
 
 volumes:
   shenren_mysql_data:

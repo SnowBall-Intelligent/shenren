@@ -23,7 +23,7 @@ import DeleteIcon from '@mui/icons-material/Delete'
 import { adminApi } from '../../api'
 import type { CaptchaProviderConfig, CaptchaSettings, CaptchaVendor } from '../../api/types'
 import { ApiError } from '../../api/client'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 const VENDORS: { value: CaptchaVendor; label: string }[] = [
   { value: 'turnstile', label: 'Cloudflare Turnstile' },
@@ -55,7 +55,7 @@ function helperFor(provider: CaptchaVendor): { site: string; secret: string; hin
 }
 
 function emptyRow(provider: CaptchaVendor): CaptchaProviderConfig {
-  return { provider, site_key: '', secret: '' }
+  return { provider, site_key: '', secret: '', secret_configured: false }
 }
 
 export default function CaptchaSettingsPage() {
@@ -103,9 +103,7 @@ export default function CaptchaSettingsPage() {
 
   const addProvider = (provider: CaptchaVendor) => {
     setForm((current) =>
-      current
-        ? { ...current, providers: [...current.providers, emptyRow(provider)] }
-        : current,
+      current ? { ...current, providers: [...current.providers, emptyRow(provider)] } : current,
     )
   }
 
@@ -140,8 +138,7 @@ export default function CaptchaSettingsPage() {
       return {
         ...current,
         providers,
-        account_update_enabled:
-          providers.length > 0 ? current.account_update_enabled : false,
+        account_update_enabled: providers.length > 0 ? current.account_update_enabled : false,
       }
     })
   }
@@ -225,9 +222,7 @@ export default function CaptchaSettingsPage() {
                     labelId={`captcha-provider-${index}`}
                     label="验证厂商"
                     value={item.provider}
-                    onChange={(e) =>
-                      updateAt(index, { provider: e.target.value as CaptchaVendor })
-                    }
+                    onChange={(e) => updateAt(index, emptyRow(e.target.value as CaptchaVendor))}
                   >
                     {options.map((p) => (
                       <MenuItem key={p.value} value={p.value}>
@@ -239,16 +234,23 @@ export default function CaptchaSettingsPage() {
                 <TextField
                   label={labels.site}
                   value={item.site_key ?? ''}
-                  onChange={(e) => updateAt(index, { site_key: e.target.value })}
+                  onChange={(e) =>
+                    updateAt(index, { site_key: e.target.value, secret_configured: false })
+                  }
                   required
                 />
                 <TextField
                   label={labels.secret}
                   type="password"
-                  autoComplete="off"
+                  autoComplete="new-password"
+                  helperText={
+                    item.secret_configured
+                      ? '已配置，留空保留原私钥。填写后将替换。'
+                      : '请填写该验证厂商对应的私钥'
+                  }
                   value={item.secret ?? ''}
                   onChange={(e) => updateAt(index, { secret: e.target.value })}
-                  required
+                  required={!item.secret_configured}
                 />
                 <Typography variant="caption" color="text.secondary">
                   {labels.hint}
@@ -274,7 +276,12 @@ export default function CaptchaSettingsPage() {
           </Stack>
         ) : null}
 
-        <Button type="submit" variant="contained" disabled={saving} sx={{ alignSelf: 'flex-start' }}>
+        <Button
+          type="submit"
+          variant="contained"
+          disabled={saving}
+          sx={{ alignSelf: 'flex-start' }}
+        >
           {saving ? '保存中…' : '保存'}
         </Button>
       </Stack>

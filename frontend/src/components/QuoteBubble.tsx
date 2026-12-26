@@ -40,7 +40,13 @@ export default function QuoteBubble({ quote, sequence, showIdentity, tightGap }:
         {showIdentity ? (
           <Typography
             variant="caption"
-            sx={{ color: 'text.secondary', display: 'block', mb: 0.5, pl: 0.25 }}
+            sx={{
+              color: 'text.secondary',
+              display: 'block',
+              mb: 0.5,
+              pl: 0.25,
+              overflowWrap: 'anywhere',
+            }}
           >
             {name}
           </Typography>
@@ -49,7 +55,7 @@ export default function QuoteBubble({ quote, sequence, showIdentity, tightGap }:
           sx={{
             display: 'inline-block',
             maxWidth: '100%',
-            bgcolor: (theme) => theme.palette.mode === 'dark' ? '#2c2c2c' : '#e9eef5',
+            bgcolor: (theme) => (theme.palette.mode === 'dark' ? '#2c2c2c' : '#e9eef5'),
             color: 'text.primary',
             borderRadius: '12px',
             px: 1.5,

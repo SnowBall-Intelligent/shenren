@@ -1,14 +1,12 @@
 name: Test
 
 on:
-  push:
-    branches: [main, master]
-  pull_request:
+  workflow_call:
   workflow_dispatch:
 
 concurrency:
   group: test-${{ github.workflow }}-${{ github.event.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   migrations:
@@ -39,21 +37,43 @@ jobs:
         with:
           workspaces: backend
 
+      - name: Verify formatting and image retention checks
+        run: |
+          (cd backend && cargo fmt --all -- --check && cargo check --locked)
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: SQLite migrations
         working-directory: backend
         env:
           TEST_DATABASE_URL: sqlite://migration-test.db?mode=rwc
-        run: cargo test -p migration --test migrations
+        run: cargo test --locked -p migration --test migrations
 
       - name: MySQL migrations
         working-directory: backend
         env:
           TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/shenren_test
-        run: cargo test -p migration --test migrations
+        run: cargo test --locked -p migration --test migrations
 
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, mysql]
+    services:
+      mysql:
+        image: ${{ matrix.database == 'mysql' && 'mysql:8.4' || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: shenren_test_e2e
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -83,28 +103,35 @@ jobs:
         working-directory: e2e
         run: npm ci
 
+      - name: Frontend lint, production build and E2E type check
+        run: |
+          npm --prefix frontend run lint
+          npm --prefix frontend run build
+          (cd e2e && npx tsc --noEmit)
+
       - name: Install Playwright browser
         working-directory: e2e
         run: npx playwright install --with-deps chromium
 
       - name: Compile API
         working-directory: backend
-        run: cargo build
+        run: cargo build --locked
 
       - name: Rust unit tests
         working-directory: backend
         run: cargo test --workspace --locked
 
       - name: API + browser e2e
-        working-directory: e2e
         env:
           CI: true
-        run: npm run test:ci
+          E2E_MYSQL: ${{ matrix.database == 'mysql' && '1' || '0' }}
+          E2E_MYSQL_PASSWORD: root
+        run: npm --prefix e2e run test:ci
 
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.database }}
           path: e2e/playwright-report
           if-no-files-found: ignore

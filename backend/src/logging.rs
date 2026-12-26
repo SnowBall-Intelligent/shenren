@@ -81,14 +81,19 @@ pub fn init(config: &Config) -> Result<LogGuards, Box<dyn std::error::Error>> {
 
     let console = tracing_subscriber::fmt::layer()
         .with_timer(timer.clone())
-        .with_filter(level);
+        .with_filter(
+            Targets::new()
+                .with_default(LevelFilter::OFF)
+                .with_target("shenren", level),
+        );
     let system = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_timer(timer.clone())
         .with_writer(system_writer)
         .with_filter(
             Targets::new()
-                .with_default(level)
+                .with_default(LevelFilter::OFF)
+                .with_target("shenren", level)
                 .with_target(AUDIT_TARGET, LevelFilter::OFF),
         );
     let audit = tracing_subscriber::fmt::layer()
@@ -98,7 +103,7 @@ pub fn init(config: &Config) -> Result<LogGuards, Box<dyn std::error::Error>> {
         .with_filter(
             Targets::new()
                 .with_default(LevelFilter::OFF)
-                .with_target(AUDIT_TARGET, level),
+                .with_target(AUDIT_TARGET, LevelFilter::INFO),
         );
 
     tracing_subscriber::registry()
@@ -152,7 +157,9 @@ impl RollingFileWriter {
     ) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         let date = Utc::now().with_timezone(&timezone).date_naive();
-        cleanup_expired(&directory, prefix, date, retention_days)?;
+        if let Err(error) = cleanup_expired(&directory, prefix, date, retention_days) {
+            eprintln!("log cleanup failed: {}", error.kind());
+        }
         let (file, segment, bytes_written) =
             open_latest_segment(&directory, prefix, date, max_bytes)?;
         Ok(Self {
@@ -181,7 +188,10 @@ impl Write for RollingFileWriter {
             .map_err(|_| io::Error::other("log writer lock poisoned"))
             .and_then(|mut state| state.write_record(buffer));
         if let Err(error) = result {
-            eprintln!("log file write failed: {error}");
+            // Records passed to this writer already have their sensitive fields removed.
+            let mut sink = io::stderr().lock();
+            let _ = writeln!(sink, "log file write failed: {}", error.kind());
+            let _ = sink.write_all(buffer);
         }
         Ok(original_len)
     }
@@ -190,7 +200,7 @@ impl Write for RollingFileWriter {
         match self.inner.lock() {
             Ok(mut state) => {
                 if let Err(error) = state.file.flush() {
-                    eprintln!("log file flush failed: {error}");
+                    eprintln!("log file flush failed: {}", error.kind());
                 }
             }
             Err(_) => eprintln!("log file flush failed: log writer lock poisoned"),
@@ -210,7 +220,11 @@ impl RollingState {
             self.open_date(today)?;
         }
         if today != self.last_cleanup {
-            cleanup_expired(&self.directory, &self.prefix, today, self.retention_days)?;
+            if let Err(error) =
+                cleanup_expired(&self.directory, &self.prefix, today, self.retention_days)
+            {
+                eprintln!("log cleanup failed: {}", error.kind());
+            }
             self.last_cleanup = today;
         }
 
@@ -249,7 +263,10 @@ fn truncate_record(buffer: &[u8], max_bytes: usize) -> Vec<u8> {
     if buffer.len() <= max_bytes {
         return buffer.to_vec();
     }
-    let keep = max_bytes.saturating_sub(TRUNCATION_MARKER.len());
+    let mut keep = max_bytes.saturating_sub(TRUNCATION_MARKER.len());
+    while keep > 0 && matches!(buffer.get(keep), Some(0x80..=0xbf)) {
+        keep -= 1;
+    }
     let mut payload = buffer[..keep].to_vec();
     payload.extend_from_slice(TRUNCATION_MARKER);
     payload
@@ -293,7 +310,7 @@ fn cleanup_expired(
         let filename = entry.file_name();
         let filename = filename.to_string_lossy();
         if let Some((date, _)) = parse_log_filename(prefix, &filename) {
-            if date < cutoff {
+            if date < cutoff && entry.file_type()?.is_file() {
                 fs::remove_file(entry.path())?;
             }
         }
@@ -311,16 +328,22 @@ fn segment_path(directory: &Path, prefix: &str, date: NaiveDate, segment: u32) -
 fn parse_log_filename(prefix: &str, filename: &str) -> Option<(NaiveDate, u32)> {
     let rest = filename.strip_prefix(&format!("{prefix}-"))?;
     let rest = rest.strip_suffix(".log")?;
-    if rest.len() < 12 {
+    let (date, digits) = rest.rsplit_once('-')?;
+    let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    let segment = digits.parse::<u32>().ok()?;
+    if segment == 0 || format!("{}-{segment:03}", parsed.format("%Y-%m-%d")) != rest {
         return None;
     }
-    let (date, segment) = rest.split_at(10);
-    let segment = segment.strip_prefix('-')?.parse().ok()?;
-    Some((NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?, segment))
+    Some((parsed, segment))
 }
 
 pub fn redact_sensitive(value: &str) -> String {
-    const SENSITIVE_MARKERS: [&str; 8] = [
+    const SENSITIVE_MARKERS: &[&str] = &[
+        "mysql:",
+        "sqlite:",
+        "bearer ",
+        "session",
+        "api-key",
         "password",
         "secret",
         "token",
@@ -362,6 +385,7 @@ pub fn emit_audit(
     let username = username.map(redact_sensitive).unwrap_or_else(|| "-".into());
     let role = role.map(redact_sensitive).unwrap_or_else(|| "-".into());
     let resource_id = resource_id
+        .filter(|id| id.parse::<i64>().is_ok() || uuid::Uuid::parse_str(id).is_ok())
         .map(redact_sensitive)
         .unwrap_or_else(|| "-".into());
     let outcome = if status.is_success() {
@@ -417,6 +441,7 @@ pub fn emit_audit(
 
 #[derive(Default)]
 struct AuditFields {
+    actor: Option<(i64, String, String)>,
     username: Option<String>,
     resource_id: Option<String>,
 }
@@ -427,6 +452,21 @@ pub struct AuditContext {
 }
 
 impl AuditContext {
+    pub fn set_actor(&self, admin: &crate::entities::admins::Model) {
+        if let Ok(mut fields) = self.fields.lock() {
+            fields.actor = Some((
+                admin.id,
+                redact_sensitive(&admin.username),
+                redact_sensitive(&admin.role),
+            ));
+        }
+    }
+    pub fn actor(&self) -> Option<(i64, String, String)> {
+        self.fields
+            .lock()
+            .ok()
+            .and_then(|fields| fields.actor.clone())
+    }
     pub fn set_username(&self, username: &str) {
         if let Ok(mut fields) = self.fields.lock() {
             fields.username = Some(redact_sensitive(username.trim()));
@@ -477,12 +517,23 @@ mod tests {
         assert_eq!(redact_sensitive("srk_very-secret-value"), "[REDACTED]");
         assert_eq!(redact_sensitive("Authorization: Bearer abc"), "[REDACTED]");
         assert_eq!(redact_sensitive("plain-admin"), "plain-admin");
+        assert_eq!(redact_sensitive("mysql://a:b@hostname/db"), "[REDACTED]");
+        assert_eq!(redact_sensitive("Session id"), "[REDACTED]");
     }
 
     #[test]
     fn parses_only_owned_log_names() {
         let parsed = parse_log_filename("system", "system-2026-08-23-001.log").unwrap();
         assert_eq!(parsed.1, 1);
+        for invalid in [
+            "system-2026-08-23-1.log",
+            "system-2026-08-23-0001.log",
+            "system-2026-08-23-000.log",
+            "system-2026-08-2文-001.log",
+            "system-2026-2-4-003.log",
+        ] {
+            assert!(parse_log_filename("system", invalid).is_none());
+        }
         assert!(parse_log_filename("system", "unrelated.log").is_none());
         assert!(parse_log_filename("system", "audit-2026-08-23-001.log").is_none());
     }

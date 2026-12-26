@@ -10,14 +10,13 @@ mod state;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cache::PublicReadCache;
 use crate::config::Config;
 use crate::services::api_key::ApiKeyLimiters;
 use crate::services::auth::hash_password;
 use crate::services::rate_limit::RateLimiters;
 use crate::state::AppState;
 use migration::{Migrator, MigratorTrait};
-use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+use sea_orm::{ConnectOptions, Database};
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -47,17 +46,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .acquire_timeout(Duration::from_secs(3))
         .sqlx_logging(false);
 
-    tracing::info!("connecting database...");
-    let db = Database::connect(opt).await?;
     if config.database_url.starts_with("sqlite:") {
-        db.execute_unprepared("PRAGMA journal_mode=WAL;").await?;
-        db.execute_unprepared("PRAGMA busy_timeout=5000;").await?;
-        db.execute_unprepared("PRAGMA synchronous=NORMAL;").await?;
+        use sea_orm::sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous};
+        let lock_wait = Duration::from_millis(
+            (config.request_timeout_secs.max(1).saturating_mul(500)).min(5000),
+        );
+        opt.map_sqlx_sqlite_opts(move |options| {
+            options
+                .foreign_keys(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(lock_wait)
+                .synchronous(SqliteSynchronous::Normal)
+        });
     }
-    Migrator::up(&db, None).await?;
+    tracing::info!("connecting database...");
+    let db = Database::connect(opt)
+        .await
+        .map_err(|_| "database connection failed, check DATABASE_URL and database availability")?;
+    Migrator::up(&db, None)
+        .await
+        .map_err(|_| "database migration failed, check schema version and database permissions")?;
     tracing::info!("migrations applied");
 
-    let dummy_password_hash = hash_password("!unused-timing-pad!")?;
+    let dummy_password_hash = hash_password("!unused-timing-pad!").await?;
     let rate_limiters = RateLimiters::new(
         config.rate_limit_home,
         config.rate_limit_submit,
@@ -71,13 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config: Arc::new(config.clone()),
         rate_limiters: Arc::new(rate_limiters),
         api_key_limiters: Arc::new(ApiKeyLimiters::new()),
-        cache: Arc::new(PublicReadCache::new()),
         dummy_password_hash: dummy_password_hash.into(),
     };
 
     let app = routes::app_router(state, &config);
     let listener = TcpListener::bind(&config.bind_addr).await?;
-    tracing::info!("listening on http://{}", config.bind_addr);
+    tracing::info!(address=%listener.local_addr()?,"listening");
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

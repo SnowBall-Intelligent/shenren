@@ -1,3 +1,4 @@
+import { credentialError } from '../../utils/validation'
 import { useEffect, useState } from 'react'
 import { Link as RouterLink, useNavigate } from 'react-router-dom'
 import {
@@ -12,7 +13,7 @@ import {
 } from '@mui/material'
 import { adminApi } from '../../api'
 import { ApiError } from '../../api/client'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 export default function SetupPage() {
   const navigate = useNavigate()
@@ -46,8 +47,9 @@ export default function SetupPage() {
       toast.error('两次输入的密码不一致')
       return
     }
-    if (password.length < 6) {
-      toast.error('密码至少 6 位')
+    const invalid = credentialError(username, password)
+    if (invalid) {
+      toast.error(invalid)
       return
     }
     setSubmitting(true)
@@ -101,6 +103,7 @@ export default function SetupPage() {
             onChange={(e) => setUsername(e.target.value)}
           />
           <TextField
+            helperText="6 至 128 个字符，不能全为空白"
             label="密码"
             type="password"
             required

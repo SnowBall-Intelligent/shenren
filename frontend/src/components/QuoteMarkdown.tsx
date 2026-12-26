@@ -1,4 +1,5 @@
 import Markdown from 'react-markdown'
+import type { Root, RootContent } from 'mdast'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
@@ -31,6 +32,25 @@ const sanitizeSchema = {
     ...defaultSchema.protocols,
     href: ['http', 'https', 'mailto'],
   },
+}
+
+// Match the API's type_parameter rule without enabling raw HTML rendering.
+function remarkTypeParameters() {
+  function walk(children: RootContent[]) {
+    children.forEach((node, index) => {
+      const previous = children[index - 1]
+      if (
+        node.type === 'html' &&
+        /^<[A-Z]>$/.test(node.value) &&
+        !'ABIPQSU'.includes(node.value[1]) &&
+        previous?.type === 'text' &&
+        /\b[A-Z][a-zA-Z0-9_]*$/.test(previous.value)
+      ) {
+        children[index] = { type: 'text', value: node.value }
+      } else if ('children' in node) walk(node.children)
+    })
+  }
+  return (tree: Root) => walk(tree.children)
 }
 
 export default function QuoteMarkdown({ content }: { content: string }) {
@@ -73,7 +93,7 @@ export default function QuoteMarkdown({ content }: { content: string }) {
           m: 0,
           my: 0.75,
           p: 1,
-          bgcolor: (theme) => theme.palette.mode === 'dark' ? 'rgba(0,0,0,0.35)' : '#f1f3f5',
+          bgcolor: (theme) => (theme.palette.mode === 'dark' ? 'rgba(0,0,0,0.35)' : '#f1f3f5'),
           borderRadius: 1,
           overflowX: 'auto',
           '& code': { bgcolor: 'transparent', p: 0 },
@@ -89,16 +109,21 @@ export default function QuoteMarkdown({ content }: { content: string }) {
       }}
     >
       <Markdown
-        remarkPlugins={[remarkGfm, remarkBreaks]}
+        skipHtml
+        urlTransform={(url) => (/^(https?:\/\/|mailto:)/i.test(url) || url === '#' ? url : '#')}
+        remarkPlugins={[remarkGfm, remarkTypeParameters, remarkBreaks]}
         rehypePlugins={[[rehypeSanitize, sanitizeSchema]]}
         unwrapDisallowed
         allowedElements={[...ALLOWED_TAGS]}
         components={{
-          a: ({ href, children }) => (
-            <a href={href} target="_blank" rel="noreferrer noopener">
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) =>
+            !href || href === '#' ? (
+              <span>{children}</span>
+            ) : (
+              <a href={href} target="_blank" rel="noreferrer noopener">
+                {children}
+              </a>
+            ),
         }}
       >
         {content}

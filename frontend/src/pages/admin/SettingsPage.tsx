@@ -12,7 +12,7 @@ import {
 import { adminApi } from '../../api'
 import type { SiteInfo } from '../../api/types'
 import { ApiError } from '../../api/client'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 export default function SettingsPage() {
   const toast = useToast()
@@ -31,7 +31,11 @@ export default function SettingsPage() {
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!form) return
+    if (!form || saving) return
+    if (!form.site_name.trim() || Array.from(form.site_name.trim()).length > 128)
+      return toast.error('站点名称需为 1 至 128 个字符')
+    if ([form.description, form.footer].some((s) => s && Array.from(s.trim()).length > 2000))
+      return toast.error('介绍和页脚各不能超过 2000 个字符')
     setSaving(true)
     try {
       const updated = await adminApi.updateSettings({
@@ -70,7 +74,6 @@ export default function SettingsPage() {
           required
           value={form.site_name}
           onChange={(e) => setForm({ ...form, site_name: e.target.value })}
-          slotProps={{ htmlInput: { maxLength: 128 } }}
         />
         <TextField
           label="简介"
@@ -78,7 +81,6 @@ export default function SettingsPage() {
           minRows={2}
           value={form.description ?? ''}
           onChange={(e) => setForm({ ...form, description: e.target.value || null })}
-          slotProps={{ htmlInput: { maxLength: 2000 } }}
         />
         <TextField
           label="Logo URL"
@@ -90,7 +92,6 @@ export default function SettingsPage() {
           label="页脚"
           value={form.footer ?? ''}
           onChange={(e) => setForm({ ...form, footer: e.target.value || null })}
-          slotProps={{ htmlInput: { maxLength: 2000 } }}
         />
         <FormControlLabel
           control={
@@ -101,7 +102,12 @@ export default function SettingsPage() {
           }
           label="允许投稿时提出新神人名称"
         />
-        <Button type="submit" variant="contained" disabled={saving} sx={{ alignSelf: 'flex-start' }}>
+        <Button
+          type="submit"
+          variant="contained"
+          disabled={saving}
+          sx={{ alignSelf: 'flex-start' }}
+        >
           {saving ? '保存中…' : '保存设置'}
         </Button>
       </Stack>

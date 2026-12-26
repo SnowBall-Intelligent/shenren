@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  Autocomplete,
+  Alert,
+  CircularProgress,
   Avatar,
   Box,
   Button,
@@ -15,31 +16,37 @@ import {
   TextField,
   Typography,
 } from '@mui/material'
-import { normalizePersons, publicApi } from '../api'
+import { PersonPicker } from './RemotePicker'
+import QqConfirmation from './QqConfirmation'
+import { lengthOf, quoteError } from '../utils/validation'
+import { publicApi } from '../api'
 import type { CaptchaPayload, Person, Quote, SiteInfo } from '../api/types'
 import QuoteMarkdownEditor from './QuoteMarkdownEditor'
-import QuotePlaceFields, { fromDatetimeLocal, toDatetimeLocal } from './QuotePlaceFields'
-import CaptchaWidget, { publicCaptchaList } from './CaptchaWidget'
-import { useToast } from './AppToast'
-import { ApiError, nameInitial, qqAvatarUrl, uploadUrl } from '../api/client'
+import QuotePlaceFields from './QuotePlaceFields'
+import { fromDatetimeLocal } from '../utils/quoteTime'
+import CaptchaWidget from './CaptchaWidget'
+import { publicCaptchaList } from '../utils/captcha'
+import { useToast } from './useToast'
+import { ApiError, nameInitial, qqAvatarUrl } from '../api/client'
 
 type Mode = 'existing' | 'propose'
 
 export default function SubmitDialog({
   open,
   onClose,
-  site,
+  onSite,
 }: {
   open: boolean
   onClose: () => void
-  site: SiteInfo | null
+  onSite: (site: SiteInfo) => void
 }) {
+  const [site, setSite] = useState<SiteInfo | null>(null)
+  const [siteError, setSiteError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const [qqConfirmed, setQqConfirmed] = useState(false)
   const allowPropose = site?.allow_propose_person ?? false
   const toast = useToast()
 
-  const [persons, setPersons] = useState<Person[]>([])
-  const [personQuery, setPersonQuery] = useState('')
-  const [personsLoading, setPersonsLoading] = useState(false)
   const [mode, setMode] = useState<Mode>('existing')
   const [person, setPerson] = useState<Person | null>(null)
   const [proposedName, setProposedName] = useState('')
@@ -60,9 +67,12 @@ export default function SubmitDialog({
     setCaptcha(payload)
   }, [])
 
-  const handleCaptchaExhausted = useCallback((message: string) => {
-    toast.error(message)
-  }, [toast])
+  const handleCaptchaExhausted = useCallback(
+    (message: string) => {
+      toast.error(message)
+    },
+    [toast],
+  )
 
   const resetCaptcha = () => {
     setCaptcha(null)
@@ -70,55 +80,46 @@ export default function SubmitDialog({
   }
 
   useEffect(() => {
-    if (open) return
-    setCaptcha(null)
-    setSkipSignal(0)
-    setPersonQuery('')
-    setPerson(null)
-    setAnchor(null)
-    setPlace('before')
-    setPublishedAt(toDatetimeLocal())
-  }, [open])
-
-  useEffect(() => {
     if (!open) return
-    let cancelled = false
-    setPersonsLoading(true)
-    const timer = window.setTimeout(() => {
-      publicApi
-        .getPersons(personQuery.trim() || undefined, 50)
-        .then((data) => {
-          if (!cancelled) setPersons(normalizePersons(data))
-        })
-        .catch(() => {
-          if (!cancelled) setPersons([])
-        })
-        .finally(() => {
-          if (!cancelled) setPersonsLoading(false)
-        })
-    }, 250)
+    let active = true
+    setSiteError('')
+    publicApi
+      .getSite()
+      .then((current) => {
+        if (!active) return
+        setSite(current)
+        onSite(current)
+      })
+      .catch((err) => {
+        if (active)
+          setSiteError(err instanceof ApiError ? err.message : '未能读取投稿规则，请重试。')
+      })
     return () => {
-      cancelled = true
-      window.clearTimeout(timer)
+      active = false
     }
-  }, [open, personQuery])
+  }, [open, retry, onSite])
 
   useEffect(() => {
-    if (!allowPropose && mode === 'propose') {
+    if (site && !allowPropose && mode === 'propose') {
       setMode('existing')
     }
-  }, [allowPropose, mode])
+  }, [allowPropose, mode, site])
 
   const canSubmit = useMemo(() => {
-    if (!content.trim()) return false
+    if (!site || !content.trim()) return false
+    if (mode === 'propose' && proposedQq && !qqConfirmed) return false
     if (captchaRequired && !captcha) return false
     if (mode === 'existing') return person != null
     return proposedName.trim().length > 0
-  }, [captcha, captchaRequired, content, mode, person, proposedName])
+  }, [captcha, captchaRequired, content, mode, person, proposedName, proposedQq, qqConfirmed, site])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!canSubmit) return
+    if (!canSubmit || submitting) return
+    const invalid = quoteError(content, source)
+    if (invalid) return toast.error(invalid)
+    if (mode === 'propose' && lengthOf(proposedName.trim()) > 64)
+      return toast.error('新神人名称不能超过 64 个字符')
     const published = fromDatetimeLocal(publishedAt)
     if (publishedAt && !published) {
       toast.error('发布时间无效')
@@ -131,6 +132,7 @@ export default function SubmitDialog({
     setSubmitting(true)
     try {
       const data = await publicApi.submit({
+        qq_public_confirmed: mode === 'propose' && qqConfirmed,
         person_id: mode === 'existing' ? person!.id : null,
         proposed_person_name: mode === 'propose' ? proposedName.trim() : null,
         proposed_person_qq: mode === 'propose' ? proposedQq.trim() || null : null,
@@ -157,6 +159,10 @@ export default function SubmitDialog({
       } else {
         toast.fromError(err)
         resetCaptcha()
+        if (err instanceof ApiError && (err.status === 409 || err.status === 400)) {
+          setSite(null)
+          setRetry((n) => n + 1)
+        }
       }
     } finally {
       setSubmitting(false)
@@ -164,134 +170,122 @@ export default function SubmitDialog({
   }
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm" scroll="paper">
+    <Dialog
+      open={open}
+      onClose={submitting ? undefined : onClose}
+      fullWidth
+      maxWidth="sm"
+      scroll="paper"
+    >
       <form onSubmit={(e) => void handleSubmit(e)}>
         <DialogTitle>投稿</DialogTitle>
         <DialogContent dividers>
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            提交后进入待审核，通过后才会显示在首页。
-          </Typography>
-
-          <Stack spacing={2.5}>
-            {allowPropose ? (
-              <RadioGroup row value={mode} onChange={(_, v) => setMode(v as Mode)}>
-                <FormControlLabel value="existing" control={<Radio />} label="选择已有神人" />
-                <FormControlLabel value="propose" control={<Radio />} label="提出新神人" />
-              </RadioGroup>
-            ) : null}
-
-            {mode === 'existing' ? (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
-                <Avatar
-                  src={person ? uploadUrl(person.avatar_url) : undefined}
-                  alt=""
-                  sx={{ width: 40, height: 40, fontSize: 16, flexShrink: 0 }}
-                >
-                  {person ? nameInitial(person.name) : '?'}
-                </Avatar>
-                <Autocomplete
-                  sx={{ flex: 1 }}
-                  options={
-                    person && !persons.some((p) => p.id === person.id)
-                      ? [person, ...persons]
-                      : persons
-                  }
-                  value={person}
-                  onChange={(_, v) => setPerson(v)}
-                  inputValue={personQuery}
-                  onInputChange={(_, v) => setPersonQuery(v)}
-                  filterOptions={(x) => x}
-                  loading={personsLoading}
-                  getOptionLabel={(o) => o.name}
-                  isOptionEqualToValue={(a, b) => a.id === b.id}
-                  renderOption={(props, option) => {
-                    const { key, ...rest } = props
-                    return (
-                      <li key={key} {...rest}>
-                        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                          <Avatar
-                            src={uploadUrl(option.avatar_url)}
-                            alt=""
-                            sx={{ width: 24, height: 24, fontSize: 12 }}
-                          >
-                            {nameInitial(option.name)}
-                          </Avatar>
-                          {option.name}
-                        </Box>
-                      </li>
-                    )
-                  }}
-                  renderInput={(params) => (
-                    <TextField {...params} label="神人" required placeholder="搜索或选择" />
-                  )}
-                />
-              </Box>
+          {!site ? (
+            siteError ? (
+              <Alert
+                severity="error"
+                action={<Button onClick={() => setRetry((n) => n + 1)}>重试</Button>}
+              >
+                {siteError}
+              </Alert>
             ) : (
-              <Stack spacing={2}>
-                <TextField
-                  label="新神人名称"
+              <CircularProgress size={24} />
+            )
+          ) : (
+            <>
+              <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                投稿通过审核后公开。若填写未来时间，需等到指定时间后才会显示。
+              </Typography>
+
+              <Stack spacing={2.5}>
+                {allowPropose ? (
+                  <RadioGroup row value={mode} onChange={(_, v) => setMode(v as Mode)}>
+                    <FormControlLabel value="existing" control={<Radio />} label="选择已有神人" />
+                    <FormControlLabel value="propose" control={<Radio />} label="提出新神人" />
+                  </RadioGroup>
+                ) : null}
+
+                {mode === 'existing' ? (
+                  <PersonPicker label="神人" required value={person} onChange={setPerson} />
+                ) : (
+                  <Stack spacing={2}>
+                    <TextField
+                      label="新神人名称"
+                      required
+                      value={proposedName}
+                      onChange={(e) => setProposedName(e.target.value)}
+                      helperText="最多 64 个字符"
+                    />
+                    <TextField
+                      label="QQ 号获取头像（可选）"
+                      value={proposedQq}
+                      onChange={(e) => {
+                        setProposedQq(e.target.value.replace(/\D/g, '').slice(0, 20))
+                        setQqConfirmed(false)
+                      }}
+                      helperText="留空使用首字头像。使用 QQ 头像会公开完整 QQ 号。"
+                      slotProps={{ htmlInput: { inputMode: 'numeric' } }}
+                    />
+                    {proposedQq && (
+                      <QqConfirmation checked={qqConfirmed} onChange={setQqConfirmed} />
+                    )}
+                    <Box sx={{ display: 'flex', justifyContent: 'center' }}>
+                      <Avatar
+                        src={qqConfirmed ? qqAvatarUrl(proposedQq) : undefined}
+                        alt={proposedName}
+                        sx={{ width: 56, height: 56 }}
+                      >
+                        {nameInitial(proposedName)}
+                      </Avatar>
+                    </Box>
+                  </Stack>
+                )}
+
+                <QuoteMarkdownEditor
+                  label="言论内容"
                   required
-                  value={proposedName}
-                  onChange={(e) => setProposedName(e.target.value)}
-                  slotProps={{ htmlInput: { maxLength: 64 } }}
+                  value={content}
+                  onChange={setContent}
+                  helperText="支持 Markdown，可使用「插入引用」。"
                 />
+
                 <TextField
-                  label="QQ 号获取头像（可选）"
-                  value={proposedQq}
-                  onChange={(e) => setProposedQq(e.target.value.replace(/\D/g, '').slice(0, 20))}
-                  helperText="将保存 QQ 头像 CDN 链接，不保存 QQ 号；留空时使用名称首字头像。"
-                  slotProps={{ htmlInput: { inputMode: 'numeric' } }}
+                  label="来源 / 备注（可选）"
+                  value={source}
+                  onChange={(e) => setSource(e.target.value)}
+                  helperText="最多 500 个字符"
                 />
-                <Box sx={{ display: 'flex', justifyContent: 'center' }}>
-                  <Avatar src={qqAvatarUrl(proposedQq)} alt={proposedName} sx={{ width: 56, height: 56 }}>
-                    {nameInitial(proposedName)}
-                  </Avatar>
-                </Box>
+
+                <QuotePlaceFields
+                  source="public"
+                  enabled={open}
+                  pinnedOnly={false}
+                  anchor={anchor}
+                  onAnchorChange={setAnchor}
+                  place={place}
+                  onPlaceChange={setPlace}
+                  publishedAt={publishedAt}
+                  onPublishedAtChange={setPublishedAt}
+                  keepOrderHint="可搜索神人或内容，仅显示已公开的普通语录。留空按发布时间排序。"
+                />
+
+                {open && captchaRequired ? (
+                  <CaptchaWidget
+                    key={captchaKey}
+                    providers={captchaProviders}
+                    skipSignal={skipSignal}
+                    onChange={handleCaptchaChange}
+                    onExhausted={handleCaptchaExhausted}
+                  />
+                ) : null}
               </Stack>
-            )}
-
-            <QuoteMarkdownEditor
-              label="言论内容"
-              required
-              value={content}
-              onChange={setContent}
-              persons={persons}
-              helperText="支持 Markdown；可用「插入引用」引用其他神人的话。"
-            />
-
-            <TextField
-              label="来源 / 备注（可选）"
-              value={source}
-              onChange={(e) => setSource(e.target.value)}
-              slotProps={{ htmlInput: { maxLength: 500 } }}
-            />
-
-            <QuotePlaceFields
-              source="public"
-              enabled={open}
-              pinnedOnly={false}
-              anchor={anchor}
-              onAnchorChange={setAnchor}
-              place={place}
-              onPlaceChange={setPlace}
-              publishedAt={publishedAt}
-              onPublishedAtChange={setPublishedAt}
-              keepOrderHint="默认展示前 10 条，可搜索神人或内容。不选则按发布时间插入现有顺序。"
-            />
-
-            {open && captchaRequired ? (
-              <CaptchaWidget
-                key={captchaKey}
-                providers={captchaProviders}
-                skipSignal={skipSignal}
-                onChange={handleCaptchaChange}
-                onExhausted={handleCaptchaExhausted}
-              />
-            ) : null}
-          </Stack>
+            </>
+          )}
         </DialogContent>
         <DialogActions>
-          <Button onClick={onClose}>关闭</Button>
+          <Button disabled={submitting} onClick={onClose}>
+            关闭
+          </Button>
           <Button type="submit" variant="contained" disabled={!canSubmit || submitting}>
             {submitting ? '提交中…' : '提交'}
           </Button>

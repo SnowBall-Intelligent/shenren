@@ -1,11 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import {
-  Alert,
-  Autocomplete,
-  Avatar,
   Box,
   Button,
-  CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
@@ -29,12 +25,10 @@ import CodeIcon from '@mui/icons-material/Code'
 import LinkIcon from '@mui/icons-material/Link'
 import VisibilityIcon from '@mui/icons-material/Visibility'
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff'
-import { normalizePersons, publicApi } from '../api'
+import { PersonPicker, QuotePicker } from './RemotePicker'
 import type { Person, Quote } from '../api/types'
-import { nameInitial, uploadUrl } from '../api/client'
+import { lengthOf } from '../utils/validation'
 import QuoteMarkdown from './QuoteMarkdown'
-
-const EMPTY_PERSONS: Person[] = []
 
 function toQuotedMarkdown(personName: string, quotedText: string): string {
   const lines = quotedText.replace(/\r\n/g, '\n').replace(/\n+$/g, '').split('\n')
@@ -50,7 +44,6 @@ function toQuotedMarkdown(personName: string, quotedText: string): string {
 export default function QuoteMarkdownEditor({
   value,
   onChange,
-  persons = EMPTY_PERSONS,
   label = '语录内容',
   helperText,
   required = false,
@@ -59,7 +52,6 @@ export default function QuoteMarkdownEditor({
 }: {
   value: string
   onChange: (value: string) => void
-  persons?: Person[]
   label?: string
   helperText?: string
   required?: boolean
@@ -218,22 +210,27 @@ export default function QuoteMarkdownEditor({
         multiline
         minRows={minRows}
         inputRef={inputRef}
-        placeholder={'支持 Markdown。引用其他神人可用「插入引用」，例如：\n> **浪疯Koru**：不\n> 不是\n\n真的吗'}
+        slotProps={{ htmlInput: { 'aria-label': label } }}
+        error={lengthOf(value.trim()) > 2000}
+        placeholder={
+          '支持 Markdown。引用其他神人可用「插入引用」，例如：\n> **浪疯Koru**：不\n> 不是\n\n真的吗'
+        }
         sx={{
           '& textarea': {
-            fontFamily:
-              'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans SC", monospace',
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans SC", monospace',
             fontSize: 14,
             lineHeight: 1.55,
           },
         }}
       />
-      {helperText ? <FormHelperText>{helperText}</FormHelperText> : null}
+      <FormHelperText error={lengthOf(value.trim()) > 2000}>
+        {helperText} {lengthOf(value.trim())} / 2000
+      </FormHelperText>
       {preview ? (
         <Box
           sx={{
             mt: 1.25,
-            bgcolor: (theme) => theme.palette.mode === 'dark' ? '#2c2c2c' : '#e9eef5',
+            bgcolor: (theme) => (theme.palette.mode === 'dark' ? '#2c2c2c' : '#e9eef5'),
             color: 'text.primary',
             borderRadius: 1,
             px: 1.5,
@@ -241,7 +238,10 @@ export default function QuoteMarkdownEditor({
             minHeight: 48,
           }}
         >
-          <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', mb: 0.75 }}>
+          <Typography
+            variant="caption"
+            sx={{ color: 'text.secondary', display: 'block', mb: 0.75 }}
+          >
             预览
           </Typography>
           {value.trim() ? (
@@ -253,225 +253,89 @@ export default function QuoteMarkdownEditor({
           )}
         </Box>
       ) : null}
-      <InsertQuoteDialog
-        open={insertOpen}
-        persons={persons}
-        onClose={() => setInsertOpen(false)}
-        onInsert={(md) => {
-          insertQuoteBlock(md)
-          setInsertOpen(false)
-        }}
-      />
+      {insertOpen && (
+        <InsertQuoteDialog
+          onClose={() => setInsertOpen(false)}
+          onInsert={(md) => {
+            insertQuoteBlock(md)
+            setInsertOpen(false)
+          }}
+        />
+      )}
     </FormControl>
   )
 }
 
 function InsertQuoteDialog({
-  open,
-  persons: personsProp,
   onClose,
   onInsert,
 }: {
-  open: boolean
-  persons: Person[]
   onClose: () => void
   onInsert: (markdown: string) => void
 }) {
-  const [persons, setPersons] = useState<Person[]>(personsProp)
   const [person, setPerson] = useState<Person | null>(null)
-  const [mode, setMode] = useState<'existing' | 'custom'>('custom')
-  const [quotes, setQuotes] = useState<Quote[]>([])
-  const [selectedQuote, setSelectedQuote] = useState<Quote | null>(null)
+  const [quote, setQuote] = useState<Quote | null>(null)
+  const [mode, setMode] = useState<'existing' | 'custom'>('existing')
   const [customText, setCustomText] = useState('')
-  const [loadingQuotes, setLoadingQuotes] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const personsRef = useRef(personsProp)
-  personsRef.current = personsProp
-
-  useEffect(() => {
-    if (!open) return
-    setPerson(null)
-    setMode('custom')
-    setQuotes([])
-    setSelectedQuote(null)
+  const text =
+    mode === 'custom' ? customText : quote?.person_id === person?.id ? (quote?.content ?? '') : ''
+  function selectPerson(next: Person | null) {
+    setPerson(next)
+    setQuote(null)
     setCustomText('')
-    setError(null)
-    const list = personsRef.current
-    if (list.length > 0) {
-      setPersons(list)
-      return
-    }
-    publicApi
-      .getPersons()
-      .then((d) => setPersons(normalizePersons(d)))
-      .catch(() => setPersons([]))
-  }, [open])
-
-  useEffect(() => {
-    if (!open || !person) {
-      setQuotes([])
-      setSelectedQuote(null)
-      return
-    }
-    let cancelled = false
-    setLoadingQuotes(true)
-    publicApi
-      .getQuotes(1, 50, person.id)
-      .then((data) => {
-        if (cancelled) return
-        setQuotes(data.items)
-        setSelectedQuote(null)
-        setMode(data.items.length > 0 ? 'existing' : 'custom')
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setQuotes([])
-          setMode('custom')
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingQuotes(false)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [open, person])
-
-  const quotedText =
-    mode === 'existing' ? (selectedQuote?.content ?? '') : customText
-
-  const canInsert = person != null && quotedText.trim().length > 0
-
-  const confirm = () => {
-    if (!person) {
-      setError('请选择要引用的神人')
-      return
-    }
-    const md = toQuotedMarkdown(person.name, quotedText)
-    if (!md) {
-      setError('请填写或选择被引用的内容')
-      return
-    }
-    onInsert(md)
   }
-
+  function confirm() {
+    if (!person || !text.trim()) return
+    const name = person.name.replace(/[\r\n]+/g, ' ').replace(/([\\[\]*_`<>])/g, '\\$1')
+    onInsert(toQuotedMarkdown(name + '（#' + person.id + '）', text))
+  }
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
+    <Dialog open onClose={onClose} fullWidth maxWidth="sm">
       <DialogTitle>插入引用</DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ mt: 1 }}>
-          {error ? (
-            <Alert severity="error" onClose={() => setError(null)}>
-              {error}
-            </Alert>
-          ) : null}
-          <Autocomplete
-            options={persons}
-            value={person}
-            onChange={(_, v) => setPerson(v)}
-            getOptionLabel={(o) => o.name}
-            isOptionEqualToValue={(a, b) => a.id === b.id}
-            renderOption={(props, option) => {
-              const { key, ...rest } = props
-              return (
-                <li key={key} {...rest}>
-                  <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                    <Avatar
-                      src={uploadUrl(option.avatar_url)}
-                      alt=""
-                      sx={{ width: 24, height: 24, fontSize: 12 }}
-                    >
-                      {nameInitial(option.name)}
-                    </Avatar>
-                    {option.name}
-                  </Box>
-                </li>
-              )
-            }}
-            renderInput={(params) => (
-              <TextField {...params} label="引用哪位神人" required placeholder="搜索或选择" />
-            )}
-          />
-          <RadioGroup
-            row
-            value={mode}
-            onChange={(_, v) => setMode(v as 'existing' | 'custom')}
-          >
-            <FormControlLabel
-              value="existing"
-              control={<Radio />}
-              label="选择已有语录"
-              disabled={!person || quotes.length === 0}
-            />
+          <Typography variant="body2" color="text.secondary">
+            引用将保留当前姓名、人物 ID 和原文，后续修改不会影响已插入的内容。
+          </Typography>
+          <PersonPicker value={person} onChange={selectPerson} label="引用哪位神人" required />
+          <RadioGroup row value={mode} onChange={(_, v) => setMode(v as 'existing' | 'custom')}>
+            <FormControlLabel value="existing" control={<Radio />} label="选择已有语录" />
             <FormControlLabel value="custom" control={<Radio />} label="自行填写" />
           </RadioGroup>
           {mode === 'existing' ? (
-            loadingQuotes ? (
-              <Box sx={{ display: 'flex', justifyContent: 'center', py: 2 }}>
-                <CircularProgress size={22} />
-              </Box>
-            ) : quotes.length === 0 ? (
-              <Typography variant="body2" color="text.secondary">
-                该神人暂无已通过语录，请自行填写引用内容。
-              </Typography>
-            ) : (
-              <Stack
-                sx={{
-                  maxHeight: 220,
-                  overflow: 'auto',
-                  border: '1px solid',
-                  borderColor: 'divider',
-                  borderRadius: 1,
-                }}
-              >
-                {quotes.map((q) => (
-                  <Box
-                    key={q.id}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedQuote(q)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        setSelectedQuote(q)
-                      }
-                    }}
-                    sx={{
-                      px: 1.25,
-                      py: 1,
-                      cursor: 'pointer',
-                      borderBottom: '1px solid',
-                      borderBottomColor: 'divider',
-                      bgcolor: selectedQuote?.id === q.id ? 'action.selected' : 'transparent',
-                      '&:hover': { bgcolor: 'action.hover' },
-                      '&:last-child': { borderBottom: 0 },
-                    }}
-                  >
-                    <Typography
-                      variant="body2"
-                      sx={{
-                        whiteSpace: 'pre-wrap',
-                        display: '-webkit-box',
-                        WebkitLineClamp: 3,
-                        WebkitBoxOrient: 'vertical',
-                        overflow: 'hidden',
-                      }}
-                    >
-                      {q.content}
-                    </Typography>
-                  </Box>
-                ))}
-              </Stack>
-            )
+            <>
+              <QuotePicker
+                key={person?.id ?? 0}
+                personId={person?.id}
+                value={quote}
+                disabled={!person}
+                onChange={setQuote}
+                label="选择要引用的语录"
+                hint="搜索原文，或在列表中向下滚动加载更多。"
+              />
+              {text && (
+                <Typography
+                  variant="body2"
+                  sx={{
+                    whiteSpace: 'pre-wrap',
+                    overflowWrap: 'anywhere',
+                    maxHeight: 180,
+                    overflow: 'auto',
+                  }}
+                >
+                  {text}
+                </Typography>
+              )}
+            </>
           ) : (
             <TextField
               label="被引用的原文"
               value={customText}
               onChange={(e) => setCustomText(e.target.value)}
+              disabled={!person}
               fullWidth
               multiline
               minRows={3}
-              placeholder="每行一句，将插入为 Markdown 引用块"
             />
           )}
         </Stack>
@@ -480,7 +344,12 @@ function InsertQuoteDialog({
         <Button type="button" onClick={onClose}>
           取消
         </Button>
-        <Button type="button" variant="contained" disabled={!canInsert} onClick={confirm}>
+        <Button
+          type="button"
+          variant="contained"
+          disabled={!person || !text.trim()}
+          onClick={confirm}
+        >
           插入
         </Button>
       </DialogActions>

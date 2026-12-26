@@ -12,7 +12,7 @@ use subtle::ConstantTimeEq;
 use crate::error::{AppError, AppResult};
 
 const KEY_PREFIX_LEN: usize = 16;
-const IDLE_ENTRY_TTL: Duration = Duration::from_secs(60 * 60);
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub fn generate_api_key() -> (String, String, String) {
     let mut bytes = [0_u8; 32];
@@ -171,17 +171,39 @@ pub struct RuntimeLimitError {
 struct RuntimeEntry {
     requests: VecDeque<Instant>,
     active: u64,
-    last_seen: Instant,
+    window: Duration,
+}
+
+struct RuntimeState {
+    entries: HashMap<i64, RuntimeEntry>,
+    last_cleanup: Instant,
+}
+impl RuntimeState {
+    fn cleanup(&mut self, now: Instant) {
+        if now.duration_since(self.last_cleanup) < CLEANUP_INTERVAL {
+            return;
+        }
+        self.last_cleanup = now;
+        self.entries.retain(|_, e| {
+            e.active > 0
+                || e.requests
+                    .back()
+                    .is_some_and(|t| now.duration_since(*t) < e.window)
+        });
+    }
 }
 
 pub struct ApiKeyLimiters {
-    entries: Mutex<HashMap<i64, RuntimeEntry>>,
+    state: Mutex<RuntimeState>,
 }
 
 impl ApiKeyLimiters {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(RuntimeState {
+                entries: HashMap::new(),
+                last_cleanup: Instant::now(),
+            }),
         }
     }
 
@@ -193,18 +215,13 @@ impl ApiKeyLimiters {
         concurrency_limit: Option<u64>,
     ) -> Result<(ApiKeyPermit, RateSnapshot), RuntimeLimitError> {
         let now = Instant::now();
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, entry| {
-            entry.active > 0
-                || !entry.requests.is_empty()
-                || now.duration_since(entry.last_seen) < IDLE_ENTRY_TTL
-        });
-        let entry = entries.entry(key_id).or_insert_with(|| RuntimeEntry {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.cleanup(now);
+        let entry = state.entries.entry(key_id).or_insert_with(|| RuntimeEntry {
             requests: VecDeque::new(),
             active: 0,
-            last_seen: now,
+            window: Duration::ZERO,
         });
-        entry.last_seen = now;
 
         if let Some(limit) = concurrency_limit {
             if entry.active >= limit {
@@ -218,6 +235,7 @@ impl ApiKeyLimiters {
         let snapshot = match (rate_limit, rate_window_secs) {
             (Some(limit), Some(window_secs)) => {
                 let window = Duration::from_secs(window_secs.max(1));
+                entry.window = window;
                 while entry
                     .requests
                     .front()
@@ -274,15 +292,19 @@ impl ApiKeyLimiters {
     }
 
     fn release(&self, key_id: i64) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = &mut state.entries;
         if let Some(entry) = entries.get_mut(&key_id) {
             entry.active = entry.active.saturating_sub(1);
-            entry.last_seen = Instant::now();
+            if entry.active == 0 && entry.requests.is_empty() {
+                entries.remove(&key_id);
+            }
         }
     }
 
     pub fn clear(&self, key_id: i64) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = &mut state.entries;
         if entries.get(&key_id).is_none_or(|entry| entry.active == 0) {
             entries.remove(&key_id);
         }
@@ -335,6 +357,31 @@ mod tests {
             &headers,
             &["*.api.example.com".to_string()]
         ));
+    }
+
+    #[test]
+    fn sweeps_inactive_keys_with_their_own_windows() {
+        let limiter = Arc::new(ApiKeyLimiters::new());
+        let (permit, _) = limiter
+            .check_and_acquire(1, Some(1), Some(1), None)
+            .unwrap();
+        drop(
+            limiter
+                .check_and_acquire(2, Some(1), Some(1), None)
+                .unwrap(),
+        );
+        drop(
+            limiter
+                .check_and_acquire(3, Some(1), Some(300), None)
+                .unwrap(),
+        );
+        let mut state = limiter.state.lock().unwrap();
+        state.cleanup(Instant::now() + CLEANUP_INTERVAL);
+        assert!(state.entries.contains_key(&1));
+        assert!(!state.entries.contains_key(&2));
+        assert!(state.entries.contains_key(&3));
+        drop(state);
+        drop(permit);
     }
 
     #[test]

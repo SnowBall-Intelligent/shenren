@@ -126,7 +126,26 @@ def classify(tags: list[str], protected: set[str]) -> tuple[str, str]:
     return "ephemeral", "all tags are dev/commit/legacy build tags"
 
 
+def still_ephemeral(base: str, candidate: dict) -> bool:
+    """Fail closed if a package version changed or a release appeared."""
+    vid = candidate.get("id")
+    if not isinstance(vid, int) or not candidate.get("name"):
+        return False
+    protected, _ = release_protect_set()
+    code, _, rows = gh_api_json(f"{base}/versions/{vid}", paginate=False)
+    if code or not rows or len(rows) != 1:
+        return False
+    current = rows[0]
+    if current.get("id") != vid or current.get("name") != candidate["name"]:
+        return False
+    tags = version_tags(current)
+    return sorted(tags) == sorted(version_tags(candidate)) and classify(tags, protected)[0] == "ephemeral"
+
+
 def main() -> int:
+    if KEEP < 1:
+        raise SystemExit("KEEP_DEV_IMAGES must be positive")
+    dry_run = os.environ.get("DRY_RUN", "").lower() in {"1", "true", "yes"}
     protected, releases = release_protect_set()
     print("=== GitHub Releases (protected names) ===")
     if not releases:
@@ -180,7 +199,13 @@ def main() -> int:
         if kind != "ephemeral" or ver.get("id") in keep_ids:
             print(f"SKIP id={ver.get('id')}: re-check {kind}: {reason}")
             continue
+        if not still_ephemeral(base, ver):
+            print(f"SKIP id={ver.get('id')}: version changed, protected, or unavailable")
+            continue
         vid = ver["id"]
+        if dry_run:
+            print(f"DRY RUN id={vid} tags={tags}")
+            continue
         print(f"DELETE id={vid} tags={tags} (confirmed not a Release tag/name)")
         dcode, dout = gh_api(f"{base}/versions/{vid}", method="DELETE")
         if dcode != 0:

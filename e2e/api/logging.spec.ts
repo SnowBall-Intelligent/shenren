@@ -1,12 +1,11 @@
 import { readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { runtimeDir } from '../helpers/test-runtime'
 import { expect, test } from '@playwright/test'
 import { createPerson } from '../helpers/api'
 import { unique } from '../helpers/env'
 
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const logDir = path.join(root, 'e2e/.tmp/runtime/data/logs')
+const logDir = path.join(runtimeDir, 'data/logs')
 const auditDir = path.join(logDir, 'admin')
 
 async function logContents(directory: string, prefix: string) {
@@ -20,7 +19,9 @@ async function logContents(directory: string, prefix: string) {
 const auditContents = () => logContents(auditDir, 'audit')
 const systemContents = () => logContents(logDir, 'system')
 
-test('admin writes produce success and failure audit records without leaking API keys', async ({ request }) => {
+test('admin writes produce success and failure audit records without leaking API keys', async ({
+  request,
+}) => {
   const personId = await createPerson(request, unique('审计神人'))
   const removed = await request.delete(`/api/admin/persons/${personId}`)
   expect(removed.status(), await removed.text()).toBe(204)
@@ -36,10 +37,14 @@ test('admin writes produce success and failure audit records without leaking API
 
   await expect
     .poll(async () => auditContents())
-    .toMatch(new RegExp(`action="delete" resource="persons" resource_id="?${personId}"?[^\n]*status=204`))
+    .toMatch(
+      new RegExp(`action="delete" resource="persons" resource_id="?${personId}"?[^\n]*status=204`),
+    )
   await expect
     .poll(async () => auditContents())
-    .toMatch(new RegExp(`action="delete" resource="persons" resource_id="?${personId}"?[^\n]*status=404`))
+    .toMatch(
+      new RegExp(`action="delete" resource="persons" resource_id="?${personId}"?[^\n]*status=404`),
+    )
   await expect
     .poll(async () => auditContents())
     .toMatch(

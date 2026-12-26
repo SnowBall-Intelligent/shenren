@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Alert, Box, CircularProgress, Typography, useTheme } from '@mui/material'
+import { Alert, Box, Button, CircularProgress, Typography, useTheme } from '@mui/material'
 import type { CaptchaPayload, CaptchaVendor, PublicCaptchaProvider } from '../api/types'
 
 type Props = {
@@ -41,13 +41,14 @@ declare global {
   }
 }
 
-const SCRIPT_SRI = {
-  turnstile:
-    'sha384-WvykcXOFmx4gv5x+RbitNq8ErqYDzeDmWG33p+AewiLdZo6kXtYDxJKPzyZsLB8r',
-  recaptcha:
-    'sha384-s78fJ1/cnyHjnT01009EsTtrAGY4qncg0dZNiFkyTEOB1PeUZQ/P4zegwL0bo+F5',
-  geetest: 'sha384-y8eoySWiKpS5tGPFaZr0uRUig3Qp3WwCIyfiEQnn5FC4ZprGhjVVifZ0JNZxedUy',
-} as const
+// The providers rotate their SDK contents at these URLs. Accept only these
+// fixed HTTPS origins and never construct script URLs from site settings.
+const SDK: Record<CaptchaVendor, string> = {
+  turnstile: 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
+  recaptcha: 'https://www.recaptcha.net/recaptcha/api.js?render=explicit',
+  geetest: 'https://static.geetest.com/v4/gt4.js',
+}
+const INIT_TIMEOUT = 15000
 
 const LABELS: Record<CaptchaVendor, string> = {
   turnstile: 'Cloudflare Turnstile',
@@ -55,31 +56,38 @@ const LABELS: Record<CaptchaVendor, string> = {
   geetest: '极验',
 }
 
-function loadScript(src: string, id: string, integrity: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existing = document.getElementById(id) as HTMLScriptElement | null
-    if (existing) {
-      if (existing.dataset.loaded === '1') {
-        resolve()
-        return
-      }
-      existing.addEventListener('load', () => resolve(), { once: true })
-      existing.addEventListener('error', () => reject(new Error('脚本加载失败')), { once: true })
-      return
-    }
+const scripts = new Map<CaptchaVendor, Promise<void>>()
+
+function discardScript(provider: CaptchaVendor) {
+  document.getElementById('captcha-' + provider)?.remove()
+  scripts.delete(provider)
+}
+
+function loadScript(provider: CaptchaVendor): Promise<void> {
+  const previous = scripts.get(provider)
+  if (previous) return previous
+  const loading = new Promise<void>((resolve, reject) => {
     const script = document.createElement('script')
-    script.id = id
-    script.src = src
+    script.id = 'captcha-' + provider
+    script.src = SDK[provider]
     script.async = true
-    script.crossOrigin = 'anonymous'
-    script.integrity = integrity
-    script.onload = () => {
-      script.dataset.loaded = '1'
-      resolve()
+    const finish = (ok: boolean) => {
+      window.clearTimeout(timer)
+      script.onload = null
+      script.onerror = null
+      if (ok) resolve()
+      else {
+        if (script.isConnected) discardScript(provider)
+        reject(new Error('验证脚本加载失败'))
+      }
     }
-    script.onerror = () => reject(new Error('脚本加载失败'))
+    const timer = window.setTimeout(() => finish(false), INIT_TIMEOUT)
+    script.onload = () => finish(true)
+    script.onerror = () => finish(false)
     document.head.appendChild(script)
   })
+  scripts.set(provider, loading)
+  return loading
 }
 
 function waitFor<T>(getter: () => T | undefined, timeoutMs = 15000): Promise<T> {
@@ -139,20 +147,22 @@ function SingleWidget({
 
     const fail = (message: string) => {
       if (cancelled) return
+      cancelled = true
+      window.clearTimeout(deadline)
+      discardScript(provider)
       onChangeRef.current(null)
       onFailRef.current(message)
     }
 
     setLoading(true)
+    emit(null)
+    const deadline = window.setTimeout(() => fail('验证加载超时，请重试'), INIT_TIMEOUT)
 
     const run = async () => {
       try {
+        await loadScript(provider)
+        if (cancelled) return
         if (provider === 'turnstile') {
-          await loadScript(
-            'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit',
-            'cf-turnstile-script',
-            SCRIPT_SRI.turnstile,
-          )
           const turnstile = await waitFor(() => window.turnstile)
           if (cancelled) return
           turnstileId = turnstile.render(host, {
@@ -163,11 +173,6 @@ function SingleWidget({
             'error-callback': () => fail('Turnstile 验证失败'),
           })
         } else if (provider === 'recaptcha') {
-          await loadScript(
-            'https://www.recaptcha.net/recaptcha/api.js?render=explicit',
-            'recaptcha-net-script',
-            SCRIPT_SRI.recaptcha,
-          )
           const grecaptcha = await waitFor(() => window.grecaptcha)
           await new Promise<void>((resolve) => grecaptcha.ready(() => resolve()))
           if (cancelled) return
@@ -179,11 +184,6 @@ function SingleWidget({
             'error-callback': () => fail('reCAPTCHA 验证失败'),
           })
         } else if (provider === 'geetest') {
-          await loadScript(
-            'https://static.geetest.com/v4/gt4.js',
-            'geetest-gt4-script',
-            SCRIPT_SRI.geetest,
-          )
           const initGeetest4 = await waitFor(() => window.initGeetest4)
           if (cancelled) return
           await new Promise<void>((resolve, reject) => {
@@ -235,6 +235,7 @@ function SingleWidget({
             )
           })
         }
+        window.clearTimeout(deadline)
         if (!cancelled) setLoading(false)
       } catch (e) {
         fail(e instanceof Error ? e.message : '人机验证加载失败')
@@ -245,6 +246,7 @@ function SingleWidget({
 
     return () => {
       cancelled = true
+      window.clearTimeout(deadline)
       if (turnstileId && window.turnstile) {
         try {
           window.turnstile.remove(turnstileId)
@@ -279,24 +281,6 @@ function SingleWidget({
   )
 }
 
-export function publicCaptchaList(captcha: {
-  providers?: PublicCaptchaProvider[]
-  provider?: string
-  site_key?: string
-} | undefined): PublicCaptchaProvider[] {
-  if (captcha?.providers?.length) {
-    return captcha.providers.filter((p) => Boolean(p.site_key))
-  }
-  if (
-    captcha?.provider &&
-    captcha.provider !== 'none' &&
-    captcha.site_key
-  ) {
-    return [{ provider: captcha.provider as CaptchaVendor, site_key: captcha.site_key }]
-  }
-  return []
-}
-
 export default function CaptchaWidget({ providers, onChange, skipSignal = 0, onExhausted }: Props) {
   const theme = useTheme()
   const [index, setIndex] = useState(0)
@@ -318,22 +302,18 @@ export default function CaptchaWidget({ providers, onChange, skipSignal = 0, onE
     skipSeen.current = skipSignalRef.current
   }, [chainKey])
 
-  const goNext = useCallback((reason: string) => {
-    setIndex((current) => {
-      const next = current + 1
-      if (next < providers.length) {
-        queueMicrotask(() => onChangeRef.current(null))
-        return next
-      }
-      queueMicrotask(() => {
-        onChangeRef.current(null)
+  const goNext = useCallback(
+    (reason: string) => {
+      onChangeRef.current(null)
+      if (index + 1 < providers.length) setIndex(index + 1)
+      else {
         setExhausted(true)
         setLastError(reason)
         onExhaustedRef.current?.(reason)
-      })
-      return current
-    })
-  }, [providers.length])
+      }
+    },
+    [index, providers.length],
+  )
 
   useEffect(() => {
     if (skipSignal <= skipSeen.current) return
@@ -354,7 +334,25 @@ export default function CaptchaWidget({ providers, onChange, skipSignal = 0, onE
   if (!current) return null
 
   if (exhausted) {
-    return <Alert severity="error">{lastError ?? '人机验证失败，请稍后重试'}</Alert>
+    return (
+      <Alert
+        severity="error"
+        action={
+          <Button
+            color="inherit"
+            onClick={() => {
+              setLastError(null)
+              setIndex(0)
+              setExhausted(false)
+            }}
+          >
+            重新加载验证
+          </Button>
+        }
+      >
+        {lastError ?? '人机验证失败，请稍后重试'}
+      </Alert>
+    )
   }
 
   return (

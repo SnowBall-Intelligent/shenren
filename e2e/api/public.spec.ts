@@ -32,12 +32,16 @@ test('approved quotes are listed; pending submissions are not', async ({ request
 
   const after = await request.get('/api/quotes?page=1&page_size=50')
   const afterBody = await after.json()
-  expect(afterBody.items.some((item: { content: string }) => item.content === pendingText)).toBeFalsy()
+  expect(
+    afterBody.items.some((item: { content: string }) => item.content === pendingText),
+  ).toBeFalsy()
 
   const review = await request.get('/api/admin/quotes?status=pending')
   expect(review.ok()).toBeTruthy()
   const pending = await review.json()
-  expect(pending.items.some((item: { content: string }) => item.content === pendingText)).toBeTruthy()
+  expect(
+    pending.items.some((item: { content: string }) => item.content === pendingText),
+  ).toBeTruthy()
 })
 
 test('quote search matches person or content', async ({ request }) => {
@@ -46,13 +50,19 @@ test('quote search matches person or content', async ({ request }) => {
   const personId = await createPerson(request, `${token}名人`)
   await createApprovedQuote(request, personId, `内容里有${token}关键字`)
 
-  const byName = await request.get(`/api/quotes?q=${encodeURIComponent(`${token}名人`)}&recent=true`)
+  const byName = await request.get(
+    `/api/quotes?q=${encodeURIComponent(`${token}名人`)}&recent=true`,
+  )
   expect((await byName.json()).total).toBeGreaterThan(0)
 
-  const byContent = await request.get(`/api/quotes?q=${encodeURIComponent(`${token}关键字`)}&recent=true`)
+  const byContent = await request.get(
+    `/api/quotes?q=${encodeURIComponent(`${token}关键字`)}&recent=true`,
+  )
   expect((await byContent.json()).total).toBeGreaterThan(0)
 
-  const miss = await request.get(`/api/quotes?q=${encodeURIComponent(unique('没有这首'))}&recent=true`)
+  const miss = await request.get(
+    `/api/quotes?q=${encodeURIComponent(unique('没有这首'))}&recent=true`,
+  )
   expect((await miss.json()).total).toBe(0)
 })
 
@@ -81,42 +91,57 @@ test('a proposed person can carry a QQ CDN avatar through approval', async ({ re
   })
   expect(enabled.ok(), await enabled.text()).toBeTruthy()
 
-  const qq = '987654321'
-  const submit = await request.post('/api/submissions', {
-    data: {
-      proposed_person_name: unique('投稿QQ神人'),
-      proposed_person_qq: qq,
-      content: unique('QQ头像投稿'),
-    },
-  })
-  expect(submit.status(), await submit.text()).toBe(201)
-  const { id } = await submit.json()
+  try {
+    const qq = '987654321'
+    expect(
+      (
+        await request.post('/api/submissions', {
+          data: { proposed_person_name: unique('未确认'), proposed_person_qq: qq, content: 'no' },
+        })
+      ).status(),
+    ).toBe(400)
+    const submit = await request.post('/api/submissions', {
+      data: {
+        proposed_person_name: unique('投稿QQ神人'),
+        proposed_person_qq: qq,
+        qq_public_confirmed: true,
+        content: unique('QQ头像投稿'),
+      },
+    })
+    expect(submit.status(), await submit.text()).toBe(201)
+    const { id } = await submit.json()
 
-  const pending = await request.get('/api/admin/quotes?status=pending&page_size=100')
-  const item = (await pending.json()).items.find((quote: { id: string }) => quote.id === id)
-  expect(item.proposed_person_avatar_url).toBe(
-    `https://q2.qlogo.cn/headimg_dl?dst_uin=${qq}&spec=0`,
-  )
+    const pending = await request.get('/api/admin/quotes?status=pending&page_size=100')
+    const item = (await pending.json()).items.find((quote: { id: string }) => quote.id === id)
+    expect(item.proposed_person_avatar_url).toBe(
+      `https://q2.qlogo.cn/headimg_dl?dst_uin=${qq}&spec=0`,
+    )
 
-  const approved = await request.post(`/api/admin/quotes/${id}/approve-json`, { data: {} })
-  expect(approved.ok(), await approved.text()).toBeTruthy()
-  expect((await approved.json()).person.avatar_url).toBe(
-    `https://q2.qlogo.cn/headimg_dl?dst_uin=${qq}&spec=0`,
-  )
+    expect(
+      (await request.post(`/api/admin/quotes/${id}/approve-json`, { data: {} })).status(),
+    ).toBe(400)
+    const approved = await request.post(`/api/admin/quotes/${id}/approve-json`, {
+      data: { qq_public_confirmed: true },
+    })
+    expect(approved.ok(), await approved.text()).toBeTruthy()
+    expect((await approved.json()).person.avatar_url).toBe(
+      `https://q2.qlogo.cn/headimg_dl?dst_uin=${qq}&spec=0`,
+    )
 
-  const existingId = await createPerson(request, unique('已有神人'))
-  const invalid = await request.post('/api/submissions', {
-    data: { person_id: existingId, proposed_person_qq: qq, content: unique('无效QQ') },
-  })
-  expect(invalid.status()).toBe(400)
-
-  await request.put('/api/admin/settings', {
-    data: {
-      site_name: settings.site_name,
-      description: settings.description,
-      logo_url: settings.logo_url,
-      footer: settings.footer,
-      allow_propose_person: settings.allow_propose_person,
-    },
-  })
+    const existingId = await createPerson(request, unique('已有神人'))
+    const invalid = await request.post('/api/submissions', {
+      data: { person_id: existingId, proposed_person_qq: qq, content: unique('无效QQ') },
+    })
+    expect(invalid.status()).toBe(400)
+  } finally {
+    await request.put('/api/admin/settings', {
+      data: {
+        site_name: settings.site_name,
+        description: settings.description,
+        logo_url: settings.logo_url,
+        footer: settings.footer,
+        allow_propose_person: settings.allow_propose_person,
+      },
+    })
+  }
 })

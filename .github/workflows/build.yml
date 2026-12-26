@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
-  build:
+  verify:
     # Any published release (including prereleases). Also rebuild when a
     # prerelease is converted to a full release (no second `published` event).
     if: >
@@ -31,7 +31,13 @@ jobs:
       (github.event.action == 'edited' &&
        github.event.changes.prerelease.from == true &&
        !github.event.release.prerelease)
+    uses: ./.github/workflows/test.yml
+
+  build:
+    needs: verify
     runs-on: ubuntu-latest
+    outputs:
+      pushed: ${{ steps.push.outcome == 'success' }}
     permissions:
       contents: write
       packages: write
@@ -102,13 +108,14 @@ jobs:
         if: env.WITH_MYSQL == 'true'
         run: |
           export SHENREN_IMAGE="$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n1)"
-          echo "Using image $SHENREN_IMAGE"
+          export MYSQL_USER=smoke_user MYSQL_DATABASE=smoke_test MYSQL_PASSWORD=ci_example
+          trap 'docker compose -f docker-compose.yml -f docker-compose.mysql.yml down -v' EXIT
           docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d --wait --wait-timeout 180
           curl -fsS --retry 20 --retry-all-errors --retry-delay 2 http://127.0.0.1:3000/api/site
           docker compose -f docker-compose.yml -f docker-compose.mysql.yml logs app
-          docker compose -f docker-compose.yml -f docker-compose.mysql.yml down -v
 
       - name: Push image to GHCR
+        id: push
         if: env.PUSH_IMAGE == 'true'
         run: |
           printf '%s\n' "${{ steps.meta.outputs.tags }}" | while read -r tag; do
@@ -116,18 +123,30 @@ jobs:
             docker push "$tag"
           done
 
-      - name: Prune old dev images
-        if: env.PUSH_IMAGE == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KEEP_DEV_IMAGES: "10"
-        run: python3 scripts/ghcr_prune_dev_images.py
-
       - name: Attach binary to GitHub Release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "${{ github.event.release.tag_name }}" \
+          gh release upload "$RELEASE_TAG" \
             ./shenren-x86_64-unknown-linux-gnu \
             --clobber
+
+  prune:
+    needs: build
+    if: needs.build.outputs.pushed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    concurrency:
+      group: ghcr-prune-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prune old dev images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_DEV_IMAGES: "10"
+        run: python3 scripts/ghcr_prune_dev_images.py

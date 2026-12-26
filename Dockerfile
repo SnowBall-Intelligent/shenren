@@ -19,12 +19,11 @@ COPY --from=backend /tmp/shenren /app/shenren
 
 ENV BIND_ADDR=0.0.0.0:3000 \
     UPLOADS_DIR=/data/uploads \
-    COOKIE_SECURE=false \
     DATABASE_URL=mysql://shenren:shenren@host.docker.internal:3306/shenren
 
 EXPOSE 3000
 VOLUME ["/data/uploads", "/app/data/logs"]
 USER shenren
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:3000/api/site" || exit 1
+    CMD curl -fsS "http://127.0.0.1:3000/health/ready" || exit 1
 ENTRYPOINT ["/app/shenren"]

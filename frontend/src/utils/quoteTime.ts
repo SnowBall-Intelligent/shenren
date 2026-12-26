@@ -26,5 +26,27 @@ export function formatQuotePublishedAt(quote: Quote) {
 
 export function quoteSummary(content: string, maxLength = 100) {
   const plain = content.replace(/\s+/g, ' ').trim()
-  return plain.length > maxLength ? `${plain.slice(0, maxLength)}...` : plain
+  const chars = Array.from(plain)
+  return chars.length > maxLength ? `${chars.slice(0, maxLength).join('')}…` : plain
+}
+
+export function toDatetimeLocal(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date()
+  if (Number.isNaN(d.getTime())) return ''
+  const pad2 = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+export function fromDatetimeLocal(value: string): string | null {
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const d = new Date(trimmed)
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getUTCFullYear() < 1000 ||
+    d.getUTCFullYear() > 9999 ||
+    toDatetimeLocal(d.toISOString()) !== trimmed.slice(0, 16)
+  )
+    return null
+  return d.toISOString()
 }

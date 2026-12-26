@@ -1,20 +1,32 @@
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { request as playwrightRequest } from '@playwright/test'
+import { startApi } from './scripts/start-api'
 import { ensureAdmin } from './helpers/api'
 import { API, WEB } from './helpers/env'
-
-const authDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '.auth')
-const adminAuthFile = path.join(authDir, 'admin.json')
+import { adminAuthFile, reuseServer } from './helpers/test-runtime'
 
 export default async function globalSetup() {
-  mkdirSync(authDir, { recursive: true })
-  const request = await playwrightRequest.newContext({
-    baseURL: API,
-    extraHTTPHeaders: { Origin: WEB },
-  })
-  await ensureAdmin(request)
-  await request.storageState({ path: adminAuthFile })
-  await request.dispose()
+  const stopApi = await startApi()
+  const stop = async () => {
+    await stopApi()
+    if (reuseServer) rmSync(adminAuthFile, { force: true })
+  }
+  try {
+    mkdirSync(path.dirname(adminAuthFile), { recursive: true })
+    const request = await playwrightRequest.newContext({
+      baseURL: API,
+      extraHTTPHeaders: { Origin: WEB },
+    })
+    try {
+      await ensureAdmin(request)
+      await request.storageState({ path: adminAuthFile })
+    } finally {
+      await request.dispose()
+    }
+    return stop
+  } catch (error) {
+    await stop()
+    throw error
+  }
 }

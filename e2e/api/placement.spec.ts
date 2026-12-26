@@ -4,10 +4,7 @@ import { unique } from '../helpers/env'
 
 test.describe.configure({ mode: 'serial' })
 
-async function quoteIds(
-  request: import('@playwright/test').APIRequestContext,
-  personId?: number,
-) {
+async function quoteIds(request: import('@playwright/test').APIRequestContext, personId?: number) {
   const query = personId ? `?page=1&page_size=50&person_id=${personId}` : '?page=1&page_size=50'
   const res = await request.get(`/api/quotes${query}`)
   expect(res.ok()).toBeTruthy()
@@ -15,18 +12,9 @@ async function quoteIds(
   return (body.items as { id: string; content: string }[]).map((item) => item.id)
 }
 
-async function findQuote(
-  request: import('@playwright/test').APIRequestContext,
-  content: string,
-  personId?: number,
-) {
-  const query = personId ? `?page=1&page_size=50&person_id=${personId}` : '?page=1&page_size=50'
-  const res = await request.get(`/api/quotes${query}`)
-  const body = await res.json()
-  return (body.items as { id: string; content: string }[]).find((item) => item.content === content)
-}
-
-test('new quote without anchor appears before older manually placed quotes', async ({ request }) => {
+test('new quote without anchor appears before older manually placed quotes', async ({
+  request,
+}) => {
   await ensureAdmin(request)
   const personId = await createPerson(request, unique('链头神人'))
   const oldContent = unique('旧语录已插位')
@@ -40,7 +28,7 @@ test('new quote without anchor appears before older manually placed quotes', asy
   const newId = (await created.json()).id as string
 
   const order = await quoteIds(request, personId)
-  expect(order.indexOf(newId)).toBeLessThan(order.indexOf(oldId))
+  expect(order).toEqual([newId, oldId])
 })
 
 test('place_after_id inserts immediately after anchor', async ({ request }) => {
@@ -49,7 +37,7 @@ test('place_after_id inserts immediately after anchor', async ({ request }) => {
   const first = unique('锚点第一条')
   const second = unique('锚点第二条')
   const firstId = await createApprovedQuote(request, personId, first)
-  await createApprovedQuote(request, personId, second)
+  const secondId = await createApprovedQuote(request, personId, second)
 
   const middle = unique('插在中间')
   const created = await request.post('/api/admin/quotes', {
@@ -63,14 +51,7 @@ test('place_after_id inserts immediately after anchor', async ({ request }) => {
   const middleId = (await created.json()).id as string
 
   const order = await quoteIds(request, personId)
-  expect(order.indexOf(middleId)).toBe(order.indexOf(firstId) + 1)
-  const secondItem = await findQuote(request, second, personId)
-  expect(secondItem).toBeTruthy()
-  if (secondItem) {
-    // Inserting after `first` only splices `middle`; earlier quotes stay above `first`.
-    expect(order.indexOf(secondItem.id)).toBeLessThan(order.indexOf(firstId))
-    expect(order.indexOf(firstId)).toBeLessThan(order.indexOf(middleId))
-  }
+  expect(order).toEqual([secondId, firstId, middleId])
 })
 
 test('past published_at lands after the just-newer quote', async ({ request }) => {
@@ -97,7 +78,7 @@ test('past published_at lands after the just-newer quote', async ({ request }) =
   const olderId = (await created.json()).id as string
 
   const order = await quoteIds(request, personId)
-  expect(order.indexOf(olderId)).toBe(order.indexOf(newerId) + 1)
+  expect(order).toEqual([newerId, olderId])
 })
 
 test('reject invalid placement anchors', async ({ request }) => {
@@ -139,6 +120,7 @@ test('reject invalid placement anchors', async ({ request }) => {
     },
   })
   expect(mismatch.status()).toBe(400)
+  expect(await quoteIds(request, personId)).toEqual([pinnedId, anchorId])
 })
 
 test('deleting a middle quote keeps chain contiguous', async ({ request }) => {
@@ -148,14 +130,16 @@ test('deleting a middle quote keeps chain contiguous', async ({ request }) => {
   const b = await createApprovedQuote(request, personId, unique('链B'))
   const c = await createApprovedQuote(request, personId, unique('链C'))
 
-  await request.post('/api/admin/quotes/reorder', {
+  const reordered = await request.post('/api/admin/quotes/reorder', {
     data: { ids: [a, b, c] },
   })
 
+  expect(reordered.status()).toBe(200)
+  expect(await quoteIds(request, personId)).toEqual([a, b, c])
   const deleted = await request.delete(`/api/admin/quotes/${b}`)
   expect(deleted.ok(), await deleted.text()).toBeTruthy()
 
   const order = await quoteIds(request, personId)
-  expect(order.indexOf(a)).toBeLessThan(order.indexOf(c))
+  expect(order).toEqual([a, c])
   expect(order).not.toContain(b)
 })

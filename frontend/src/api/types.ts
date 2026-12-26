@@ -26,7 +26,8 @@ export interface CaptchaPayload {
 export interface CaptchaProviderConfig {
   provider: CaptchaVendor
   site_key: string | null
-  secret: string | null
+  secret_configured: boolean
+  secret?: string
 }
 
 export interface CaptchaSettings {
@@ -50,6 +51,7 @@ export interface Person {
   name: string
   avatar_url: string
   created_at?: string
+  quote_count?: number
 }
 
 export interface QuotePerson {
@@ -63,6 +65,9 @@ export interface Quote {
   person_id?: number | null
   proposed_person_name?: string | null
   proposed_person_avatar_url?: string | null
+  position_preview?: string | null
+  place_before_id?: string | null
+  place_after_id?: string | null
   content: string
   source: string | null
   status?: 'pending' | 'approved' | 'rejected'
@@ -76,6 +81,8 @@ export interface Quote {
 }
 
 export interface QuoteWrite {
+  clear_position?: boolean
+  revision?: number
   person_id: number
   content: string
   source?: string | null
@@ -86,6 +93,8 @@ export interface QuoteWrite {
 }
 
 export interface Paginated<T> {
+  version?: string
+  revision?: number
   items: T[]
   total: number
   page: number
@@ -93,6 +102,7 @@ export interface Paginated<T> {
 }
 
 export interface SubmissionPayload {
+  qq_public_confirmed?: boolean
   person_id?: number | null
   proposed_person_name?: string | null
   proposed_person_qq?: string | null
@@ -143,6 +153,7 @@ export interface SiteSettingsUpdate {
 }
 
 export interface ApiErrorBody {
+  code?: string
   error?: string
   message?: string
   captcha_fallback?: boolean

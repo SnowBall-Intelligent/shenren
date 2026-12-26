@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useState } from 'react'
 import {
   Alert,
   Avatar,
@@ -11,7 +11,6 @@ import {
   DialogTitle,
   IconButton,
   Stack,
-  TablePagination,
   TextField,
   Typography,
 } from '@mui/material'
@@ -19,46 +18,44 @@ import DeleteIcon from '@mui/icons-material/Delete'
 import EditIcon from '@mui/icons-material/Edit'
 import { adminApi } from '../../api'
 import type { Person } from '../../api/types'
-import { ApiError, nameInitial, qqAvatarUrl, uploadUrl } from '../../api/client'
+import { ApiError, nameInitial, uploadUrl } from '../../api/client'
+import { useAdminPage } from '../../components/useAdminPage'
+import AdminPagination from '../../components/AdminPagination'
+import { PersonPicker } from '../../components/RemotePicker'
+import AvatarFields from '../../components/AvatarFields'
+import {
+  appendAvatar,
+  type AvatarDraft,
+  needsConfirmation,
+  validateAvatar,
+} from '../../utils/avatar'
+import { lengthOf } from '../../utils/validation'
 import QuoteCreateDialog from './QuoteCreateDialog'
-import { useToast } from '../../components/AppToast'
+import { useToast } from '../../components/useToast'
 
 export default function PersonsPage() {
   const toast = useToast()
-  const [persons, setPersons] = useState<Person[]>([])
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
-  const [total, setTotal] = useState(0)
-  const [loading, setLoading] = useState(true)
+  const list = useAdminPage<Person>(adminApi.listPersons)
+  const { items: persons, total, loading, error, refresh } = list
   const [dialog, setDialog] = useState<'create' | Person | null>(null)
+  const [transfer, setTransfer] = useState<Person | null>(null)
   const [quotePerson, setQuotePerson] = useState<Person | null>(null)
-
-  const load = useCallback(async (p = 1, size = pageSize) => {
-    setLoading(true)
+  const [busy, setBusy] = useState(false)
+  const handleDelete = async (p: Person) => {
+    if (p.quote_count) {
+      setTransfer(p)
+      return
+    }
+    if (busy || !window.confirm('确定删除 ' + p.name + ' #' + p.id + '？')) return
+    setBusy(true)
     try {
-      const data = await adminApi.listPersons({ page: p, page_size: size })
-      setPersons(data.items)
-      setTotal(data.total)
-      setPage(data.page)
-      setPageSize(data.page_size)
+      await adminApi.deletePerson(p.id)
+      toast.success('已删除神人')
     } catch (e) {
       toast.fromError(e)
     } finally {
-      setLoading(false)
-    }
-  }, [pageSize, toast])
-
-  useEffect(() => {
-    void load(1)
-  }, [load])
-
-  const handleDelete = async (id: number) => {
-    if (!window.confirm('确定删除该神人？')) return
-    try {
-      await adminApi.deletePerson(id)
-      await load(page)
-    } catch (e) {
-      toast.fromError(e)
+      refresh()
+      setBusy(false)
     }
   }
 
@@ -73,7 +70,11 @@ export default function PersonsPage() {
         </Button>
       </Stack>
 
-      {loading ? (
+      {error ? (
+        <Alert severity="error" action={<Button onClick={() => refresh()}>重试</Button>}>
+          {error}
+        </Alert>
+      ) : loading ? (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}>
           <CircularProgress />
         </Box>
@@ -84,9 +85,12 @@ export default function PersonsPage() {
           {persons.map((p) => (
             <Box
               key={p.id}
+              role="article"
+              aria-label={p.name + ' #' + p.id}
               sx={{
                 display: 'flex',
                 alignItems: 'center',
+                flexWrap: 'wrap',
                 gap: 1.5,
                 p: 1.5,
                 bgcolor: 'background.paper',
@@ -98,14 +102,30 @@ export default function PersonsPage() {
               <Avatar src={uploadUrl(p.avatar_url)} alt={p.name}>
                 {nameInitial(p.name)}
               </Avatar>
-              <Typography sx={{ flex: 1 }}>{p.name}</Typography>
+              <Box sx={{ flex: '1 1 130px', minWidth: 0, overflowWrap: 'anywhere' }}>
+                <Typography>{p.name}</Typography>
+                <Typography variant="caption" color="text.secondary">
+                  #{p.id} · 关联 {p.quote_count ?? 0} 条语录
+                </Typography>
+              </Box>
+              {!!p.quote_count && (
+                <Button size="small" onClick={() => setTransfer(p)}>
+                  转移语录
+                </Button>
+              )}
               <Button size="small" onClick={() => setQuotePerson(p)}>
                 添加语录
               </Button>
               <IconButton size="small" onClick={() => setDialog(p)} aria-label="编辑">
                 <EditIcon fontSize="small" />
               </IconButton>
-              <IconButton size="small" color="error" onClick={() => void handleDelete(p.id)} aria-label="删除">
+              <IconButton
+                size="small"
+                color="error"
+                disabled={busy}
+                onClick={() => void handleDelete(p)}
+                aria-label="删除"
+              >
                 <DeleteIcon fontSize="small" />
               </IconButton>
             </Box>
@@ -113,196 +133,159 @@ export default function PersonsPage() {
         </Stack>
       )}
 
-      <TablePagination
-        component="div"
-        count={total}
-        page={Math.max(0, page - 1)}
-        onPageChange={(_, next) => void load(next + 1, pageSize)}
-        rowsPerPage={pageSize}
-        onRowsPerPageChange={(e) => {
-          const size = parseInt(e.target.value, 10)
-          setPageSize(size)
-          void load(1, size)
-        }}
-        rowsPerPageOptions={[10, 20, 50]}
-        labelRowsPerPage="每页"
-        labelDisplayedRows={({ from, to, count }) =>
-          `${from}–${to} / ${count === -1 ? `超过 ${to}` : count}`
-        }
-      />
-
-      <PersonDialog
-        open={dialog !== null}
-        person={dialog === 'create' || dialog === null ? null : dialog}
-        onClose={() => setDialog(null)}
-        onSaved={async () => {
-          setDialog(null)
-          await load(page)
-        }}
-      />
-      <QuoteCreateDialog
-        open={quotePerson !== null}
-        person={quotePerson}
-        persons={persons}
-        onClose={() => setQuotePerson(null)}
-        onCreated={() => setQuotePerson(null)}
-      />
+      <AdminPagination {...list} disabled={busy || loading} />
+      {dialog && (
+        <PersonDialog
+          person={dialog === 'create' ? null : dialog}
+          onClose={() => setDialog(null)}
+          onSaved={() => {
+            setDialog(null)
+            refresh(dialog === 'create' ? 1 : list.page)
+          }}
+        />
+      )}
+      {transfer && (
+        <TransferDialog
+          person={transfer}
+          close={() => setTransfer(null)}
+          saved={() => {
+            setTransfer(null)
+            refresh()
+          }}
+        />
+      )}
+      {quotePerson && (
+        <QuoteCreateDialog
+          open
+          person={quotePerson}
+          onClose={() => setQuotePerson(null)}
+          onCreated={() => {
+            setQuotePerson(null)
+            refresh()
+          }}
+        />
+      )}
     </Box>
   )
 }
 
-function PersonDialog({
-  open,
+function TransferDialog({
   person,
-  onClose,
-  onSaved,
+  close,
+  saved,
 }: {
-  open: boolean
-  person: Person | null
-  onClose: () => void
-  onSaved: () => Promise<void>
+  person: Person
+  close: () => void
+  saved: () => void
 }) {
-  const [name, setName] = useState('')
-  const [avatar, setAvatar] = useState<File | null>(null)
-  const [avatarUrl, setAvatarUrl] = useState('')
-  const [qq, setQq] = useState('')
-  const [previewObjectUrl, setPreviewObjectUrl] = useState<string | null>(null)
+  const [target, setTarget] = useState<Person | null>(null)
   const [busy, setBusy] = useState(false)
-  const [formError, setFormError] = useState<string | null>(null)
-
-  useEffect(() => {
-    if (open) {
-      setName(person?.name ?? '')
-      setAvatar(null)
-      setAvatarUrl('')
-      setQq('')
-      setFormError(null)
-    }
-  }, [open, person])
-
-  useEffect(() => {
-    if (!avatar) {
-      setPreviewObjectUrl(null)
-      return
-    }
-    const url = URL.createObjectURL(avatar)
-    setPreviewObjectUrl(url)
-    return () => URL.revokeObjectURL(url)
-  }, [avatar])
-
-  const previewSrc =
-    previewObjectUrl ??
-    (qqAvatarUrl(qq) || avatarUrl.trim() || (person ? uploadUrl(person.avatar_url) : undefined) || undefined)
-
-  const submit = async () => {
-    const trimmed = name.trim()
-    const url = avatarUrl.trim()
-    const qqValue = qq.trim()
-    if (!trimmed) {
-      setFormError('请填写名称')
-      return
-    }
-    if (url && !avatar && !/^https?:\/\//i.test(url)) {
-      setFormError('头像 URL 须以 http:// 或 https:// 开头')
-      return
-    }
-    if (qqValue && !qqAvatarUrl(qqValue)) {
-      setFormError('请输入 5-20 位、首位不为 0 的 QQ 号')
-      return
-    }
+  const [error, setError] = useState('')
+  const toast = useToast()
+  async function save() {
+    if (!target || busy) return
     setBusy(true)
-    setFormError(null)
     try {
-      const form = new FormData()
-      form.append('name', trimmed)
-      if (avatar) form.append('avatar', avatar)
-      else if (qqValue) form.append('qq', qqValue)
-      else if (url) form.append('avatar_url', url)
-      if (person) {
-        await adminApi.updatePerson(person.id, form)
-      } else {
-        await adminApi.createPerson(form)
-      }
-      await onSaved()
+      toast.fromSuccess(await adminApi.transferPerson(person.id, target.id))
+      saved()
     } catch (e) {
-      setFormError(e instanceof ApiError ? e.message : '保存失败')
+      setError(e instanceof ApiError ? e.message : '转移失败，请重试')
     } finally {
       setBusy(false)
     }
   }
-
   return (
-    <Dialog open={open} onClose={onClose} fullWidth maxWidth="sm">
-      <DialogTitle>{person ? '编辑神人' : '新增神人'}</DialogTitle>
+    <Dialog open onClose={busy ? undefined : close} fullWidth maxWidth="sm">
+      <DialogTitle>转移语录</DialogTitle>
       <DialogContent>
         <Stack spacing={2} sx={{ mt: 1 }}>
-          {formError ? (
-            <Alert severity="error" onClose={() => setFormError(null)}>
-              {formError}
-            </Alert>
-          ) : null}
-          <TextField
-            label="名称"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            fullWidth
+          <Alert severity="warning">
+            {person.name} #{person.id} 仍关联 {person.quote_count}{' '}
+            条语录，暂不能删除。转移将包含所有审核状态，原人物会保留，已插入的引用不会改变。
+          </Alert>
+          {error && <Alert severity="error">{error}</Alert>}
+          <PersonPicker
+            label="转移到"
+            excludeId={person.id}
+            value={target}
+            onChange={setTarget}
             required
-            slotProps={{ htmlInput: { maxLength: 128 } }}
           />
-          <Button variant="outlined" component="label">
-            {avatar ? avatar.name : person ? '更换头像（可选）' : '上传头像（可选）'}
-            <input
-              type="file"
-              hidden
-              accept="image/*"
-              onChange={(e) => {
-                setAvatar(e.target.files?.[0] ?? null)
-                if (e.target.files?.[0]) {
-                  setAvatarUrl('')
-                  setQq('')
-                }
-              }}
-            />
-          </Button>
-          <TextField
-            label="QQ 号获取头像（可选）"
-            value={qq}
-            onChange={(e) => {
-              setQq(e.target.value.replace(/\D/g, '').slice(0, 20))
-              if (e.target.value.trim()) {
-                setAvatar(null)
-                setAvatarUrl('')
-              }
-            }}
-            fullWidth
-            placeholder="输入 QQ 号"
-            helperText="将保存 QQ 头像 CDN 链接，不保存 QQ 号。"
-            slotProps={{ htmlInput: { inputMode: 'numeric' } }}
-          />
-          <TextField
-            label="头像 URL（可选）"
-            value={avatarUrl}
-            onChange={(e) => {
-              setAvatarUrl(e.target.value)
-              if (e.target.value.trim()) {
-                setAvatar(null)
-                setQq('')
-              }
-            }}
-            fullWidth
-            placeholder="https://"
-            helperText="也可上传文件。都不填时将使用名称首字生成头像。"
-          />
-          <Box sx={{ display: 'flex', justifyContent: 'center' }}>
-            <Avatar src={previewSrc} alt={name} sx={{ width: 64, height: 64 }}>
-              {nameInitial(name)}
-            </Avatar>
-          </Box>
         </Stack>
       </DialogContent>
       <DialogActions>
-        <Button onClick={onClose}>取消</Button>
-        <Button variant="contained" disabled={busy} onClick={() => void submit()}>
+        <Button disabled={busy} onClick={close}>
+          取消
+        </Button>
+        <Button variant="contained" disabled={busy || !target} onClick={() => void save()}>
+          确认转移
+        </Button>
+      </DialogActions>
+    </Dialog>
+  )
+}
+
+function PersonDialog({
+  person,
+  onClose,
+  onSaved,
+}: {
+  person: Person | null
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [name, setName] = useState(person?.name ?? '')
+  const [avatar, setAvatar] = useState<AvatarDraft>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function submit() {
+    if (!name.trim() || lengthOf(name.trim()) > 128) return setError('名称需为 1 至 128 个字符')
+    const invalid = validateAvatar(avatar)
+    if (invalid) return setError(invalid)
+    const form = new FormData()
+    form.set('name', name.trim())
+    appendAvatar(form, avatar)
+    setBusy(true)
+    try {
+      if (person) await adminApi.updatePerson(person.id, form)
+      else await adminApi.createPerson(form)
+      onSaved()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '保存失败，请重试')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog open onClose={busy ? undefined : onClose} fullWidth maxWidth="sm">
+      <DialogTitle>{person ? '编辑神人' : '新增神人'}</DialogTitle>
+      <DialogContent>
+        <Stack spacing={2} sx={{ mt: 1 }}>
+          {error && <Alert severity="error">{error}</Alert>}
+          <TextField
+            label="名称"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            helperText="最多 128 个字符"
+          />
+          <AvatarFields
+            name={name}
+            value={avatar}
+            onChange={setAvatar}
+            current={person?.avatar_url}
+          />
+        </Stack>
+      </DialogContent>
+      <DialogActions>
+        <Button disabled={busy} onClick={onClose}>
+          取消
+        </Button>
+        <Button
+          variant="contained"
+          disabled={busy || (needsConfirmation(avatar) && !avatar.confirmed)}
+          onClick={() => void submit()}
+        >
           保存
         </Button>
       </DialogActions>

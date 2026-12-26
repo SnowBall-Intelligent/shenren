@@ -2,9 +2,10 @@ use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::Utc;
-use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
-use tower_sessions::Session;
 
 use crate::entities::api_keys;
 use crate::error::{AppError, AppResult};
@@ -13,7 +14,7 @@ use crate::services::api_key::{
     encode_string_list, generate_api_key, normalize_domain_rules, normalize_ip_rules,
     parse_string_list,
 };
-use crate::services::auth::require_super_admin;
+use crate::services::auth::SuperAdmin;
 use crate::state::AppState;
 
 #[derive(Deserialize)]
@@ -125,11 +126,11 @@ fn item(model: api_keys::Model, key: Option<String>) -> AppResult<ApiKeyItem> {
 
 pub async fn list(
     State(state): State<AppState>,
-    session: Session,
+    _: SuperAdmin,
 ) -> AppResult<Json<Vec<ApiKeyItem>>> {
-    require_super_admin(&session, &state.db).await?;
     let rows = api_keys::Entity::find()
         .order_by_desc(api_keys::Column::CreatedAt)
+        .order_by_desc(api_keys::Column::Id)
         .all(&state.db)
         .await?;
     let items = rows
@@ -141,14 +142,14 @@ pub async fn list(
 
 pub async fn create(
     State(state): State<AppState>,
-    session: Session,
+    _: SuperAdmin,
     Extension(audit): Extension<AuditContext>,
     Json(body): Json<ApiKeyBody>,
 ) -> AppResult<(StatusCode, Json<ApiKeyItem>)> {
-    require_super_admin(&session, &state.db).await?;
     let body = validate_body(body)?;
     let (raw, prefix, hash) = generate_api_key();
     let now = Utc::now().fixed_offset();
+    let tx = state.db.begin().await?;
     let model = api_keys::ActiveModel {
         id: sea_orm::NotSet,
         name: Set(body.name),
@@ -166,19 +167,19 @@ pub async fn create(
         updated_at: Set(now),
         last_used_at: Set(None),
     }
-    .insert(&state.db)
+    .insert(&tx)
     .await?;
+    crate::services::write::commit(tx).await?;
     audit.set_resource_id(model.id);
     Ok((StatusCode::CREATED, Json(item(model, Some(raw))?)))
 }
 
 pub async fn update(
     State(state): State<AppState>,
-    session: Session,
+    _: SuperAdmin,
     Path(id): Path<i64>,
     Json(body): Json<ApiKeyBody>,
 ) -> AppResult<Json<ApiKeyItem>> {
-    require_super_admin(&session, &state.db).await?;
     let body = validate_body(body)?;
     let model = api_keys::Entity::find_by_id(id)
         .one(&state.db)
@@ -194,24 +195,26 @@ pub async fn update(
     active.allowed_ips = Set(encode_string_list(&body.allowed_ips)?);
     active.allowed_domains = Set(encode_string_list(&body.allowed_domains)?);
     active.updated_at = Set(Utc::now().fixed_offset());
-    let updated = active.update(&state.db).await?;
-    state.api_key_limiters.clear(id);
+    let tx = state.db.begin().await?;
+    let updated = active.update(&tx).await?;
+    crate::services::write::commit(tx).await?;
     Ok(Json(item(updated, None)?))
 }
 
 pub async fn delete(
     State(state): State<AppState>,
-    session: Session,
+    _: SuperAdmin,
     Path(id): Path<i64>,
 ) -> AppResult<Json<ApiKeyMessage>> {
-    require_super_admin(&session, &state.db).await?;
+    let tx = state.db.begin().await?;
     let result = api_keys::Entity::delete_many()
         .filter(api_keys::Column::Id.eq(id))
-        .exec(&state.db)
+        .exec(&tx)
         .await?;
     if result.rows_affected == 0 {
         return Err(AppError::not_found("API Key 不存在"));
     }
+    crate::services::write::commit(tx).await?;
     state.api_key_limiters.clear(id);
     Ok(Json(ApiKeyMessage {
         message: "API Key 已删除".to_string(),
@@ -220,10 +223,9 @@ pub async fn delete(
 
 pub async fn reset_usage(
     State(state): State<AppState>,
-    session: Session,
+    _: SuperAdmin,
     Path(id): Path<i64>,
 ) -> AppResult<Json<ApiKeyItem>> {
-    require_super_admin(&session, &state.db).await?;
     let model = api_keys::Entity::find_by_id(id)
         .one(&state.db)
         .await?
@@ -232,7 +234,8 @@ pub async fn reset_usage(
     active.used_count = Set(0);
     active.last_used_at = Set(None);
     active.updated_at = Set(Utc::now().fixed_offset());
-    let updated = active.update(&state.db).await?;
-    state.api_key_limiters.clear(id);
+    let tx = state.db.begin().await?;
+    let updated = active.update(&tx).await?;
+    crate::services::write::commit(tx).await?;
     Ok(Json(item(updated, None)?))
 }
